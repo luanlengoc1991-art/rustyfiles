@@ -7209,7 +7209,22 @@ impl FolderView {
 
         // equal-width columns: a card alone on the last row is as wide as the others
         let avail = f32::from(self.content_width) - 48.; // p_6 on both sides
-        let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
+        let compact_card = |id: ElementId| {
+            h_flex()
+                .id(id)
+                .px_3()
+                .py_2()
+                .gap_2()
+                .min_w_0()
+                .items_center()
+                .rounded(theme::RADIUS)
+                .bg(p.tile_bg)
+                .border_1()
+                .border_color(p.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.tile_hover))
+        };
+        let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, 120., 165., 8.)).gap_2();
         let labels = {
             let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::i18n::td(&f.title), f.path.as_path())).collect();
             crate::places::pin_labels(&named)
@@ -7219,18 +7234,18 @@ impl FolderView {
             let menu_path = f.path.clone();
             let shell_icon = if windows_file_explorer_theme {
                 self.images.update(cx, |images, cx| {
-                    images.shell_icon_ui(&path.to_string_lossy(), 28, cx)
+                    images.shell_icon_ui(&path.to_string_lossy(), 18, cx)
                 })
             } else {
                 None
             };
             let mut names = crate::icon_theme::special_folder_names(&f.path).to_vec();
             names.extend_from_slice(crate::icon_theme::FOLDER_NAMES);
-            let picture = item_icon(cx, &f.path, &names, Category::Folder, "", true, 28.);
+            let picture = item_icon(cx, &f.path, &names, Category::Folder, "", true, 18.);
             pinned_grid = pinned_grid.child(
-                card(("pin", i).into())
-                    .child(home_icon(picture.or(shell_icon), f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
-                    .child(div().text_sm().child(labels[i].clone()))
+                compact_card(("pin", i).into())
+                    .child(home_icon(picture.or(shell_icon), f.icon, 18., (!windows_file_explorer_theme).then_some(p.accent)))
+                    .child(div().flex_1().min_w_0().text_xs().font_weight(FontWeight::MEDIUM).overflow_hidden().text_ellipsis().whitespace_nowrap().child(labels[i].clone()))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(path.clone()), cx)))
                     // the sidebar's menu for the folder (Open in a new tab, Remove from the sidebar, …), as the drive tiles have it
                     // (a Discord report: Quick access items had no right-click menu)
@@ -7261,7 +7276,7 @@ impl FolderView {
             let usage_root = d.root.clone();
             let shell_icon = if windows_file_explorer_theme {
                 self.images.update(cx, |images, cx| {
-                    images.shell_icon_ui(&root.to_string_lossy(), 28, cx)
+                    images.shell_icon_ui(&root.to_string_lossy(), 42, cx)
                 })
             } else {
                 None
@@ -7271,26 +7286,29 @@ impl FolderView {
             let menu_root = root.clone();
             drive_cards[slot].push(
                 card(("drive", i).into())
+                    .px_5()
+                    .py_4()
                     .min_w_0()
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_4()
                             .items_center()
-                            .child(home_icon(pack_icon(cx, places::drive_icon_names(d.kind), 28.).or(shell_icon), places::drive_icon(&d), 28., (!windows_file_explorer_theme).then_some(p.text_secondary)))
+                            .child(home_icon(pack_icon(cx, places::drive_icon_names(d.kind), 42.).or(shell_icon), places::drive_icon(&d), 42., (!windows_file_explorer_theme).then_some(p.text_secondary)))
                             .child(
                                 // (min_w_0 and the ellipsis: a long network drive name (a share name with its server) pushed
                                 // the bar and the usage button out of the card)
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_1()
+                                    .gap_2()
                                     .child({
                                         // the whole name on hover, as it is cut short when it does not fit
                                         let full: SharedString = crate::places::drive_name(&d).into();
                                         let tip = full.clone();
                                         div()
                                             .id(("drive-name", i))
-                                            .text_sm()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .min_w_0()
                                             .overflow_hidden()
                                             .text_ellipsis()
@@ -7300,7 +7318,7 @@ impl FolderView {
                                     })
                                     .child(
                                         div()
-                                            .h(px(6.))
+                                            .h(px(10.))
                                             .w_full()
                                             .rounded_full()
                                             .bg(p.pressed)
@@ -7314,17 +7332,17 @@ impl FolderView {
                                             .min_w_0()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(p.text_secondary)
                                             .child(div().min_w_0().overflow_hidden().text_ellipsis().child(if d.total > 0 { format!("{} {} / {}", format::size(d.free), t!("boş"), format::size(d.total)) } else { String::new() }))
-                                            .when(d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
+                                            .when(d.total > 0, |r| r.child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("{}%", (frac * 100.).round() as u32)))),
                                     ),
                             )
                             // where the space goes, as its own tab (the card itself opens the drive)
                             .child(
                                 div()
                                     .id(("drive-usage", i))
-                                    .size(px(28.))
+                                    .size(px(34.))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -7336,7 +7354,7 @@ impl FolderView {
                                         cx.stop_propagation();
                                         cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
                                     }))
-                                    .child(Icon::new(L::ChartPie).size(px(16.)).text_color(p.text_secondary)),
+                                    .child(Icon::new(L::ChartPie).size(px(18.)).text_color(p.text_secondary)),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(root.clone()), cx)))
@@ -7362,8 +7380,9 @@ impl FolderView {
                 if cards.is_empty() || !shown(key) {
                     continue;
                 }
+                let cols = tile_cols(avail, 340., 520., 16.).min(cards.len().max(3) as u16);
                 drive_sections.push(
-                    v_flex().gap_4().child(section(title)).child(div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3().children(cards)).into_any_element(),
+                    v_flex().gap_4().child(section(title)).child(div().grid().grid_cols(cols).gap_4().children(cards)).into_any_element(),
                 );
             }
         }
@@ -7386,19 +7405,25 @@ impl FolderView {
             );
         }
 
-        let mut tag_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
+        let mut tag_grid = h_flex().flex_wrap().gap_2();
         let has_tags = !tags.is_empty() && shown("tags");
         for (id, name, color, count) in tags {
             tag_grid = tag_grid.child(
-                card(("home-tag", id as usize).into())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().size(px(10.)).flex_shrink_0().rounded_full().bg(crate::tags::color(color)))
-                            .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::i18n::td(&name))),
-                    )
-                    .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(count)))
+                h_flex()
+                    .id(("home-tag", id as usize))
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded(theme::RADIUS)
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.tile_hover))
+                    .child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(crate::tags::color(color)))
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(crate::i18n::td(&name)))
+                    .child(div().text_xs().text_color(p.text_tertiary).whitespace_nowrap().child(format!("{count}")))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Tag(id), cx))),
             );
         }
