@@ -284,7 +284,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Detaylar  (Ctrl+Shift+1)", "Details  (Ctrl+Shift+1)"),
     ("Izgara  (Ctrl+Shift+2)", "Grid  (Ctrl+Shift+2)"),
     ("Sütunlar  (Ctrl+Shift+3)", "Columns  (Ctrl+Shift+3)"),
-    ("Çift panel  (Ctrl+Shift+D)", "Dual pane  (Ctrl+Shift+D)"),
+    ("Çift panel  (F3 / Ctrl+Shift+D)", "Dual pane  (F3 / Ctrl+Shift+D)"),
     ("Önizleme paneli  (Alt+P)", "Preview pane  (Alt+P)"),
     ("Oto", "Auto"),
     ("Sabit", "Fixed"),

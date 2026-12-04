@@ -1098,7 +1098,7 @@ impl FolderView {
                 v.push(
                     Item::action(t!("Çift panel"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
                         .checked(dual)
-                        .hint("Ctrl+Shift+D"),
+                        .hint("F3 / Ctrl+Shift+D"),
                 );
                 v.push(Item::action(t!("Raf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
                 v

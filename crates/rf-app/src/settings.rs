@@ -1381,9 +1381,9 @@ impl Default for Settings {
         Self {
             theme: ThemePref::System,
             language: Lang::System,
-            default_view: DefaultView::Adaptive,
+            default_view: DefaultView::Grid,
             default_row_size: 1,
-            default_grid_size: 2,
+            default_grid_size: 1,
             show_hidden: false,
             preview_open: true,
             picker_preview_open: true,
@@ -1411,7 +1411,7 @@ impl Default for Settings {
             toolbar_windows_icons: false,
             toolbar_accent_icons: false,
             menu_windows_icons: false,
-            toolbar_extra: Vec::new(),
+            toolbar_extra: vec!["dual".into()],
             toolbar_commands: Vec::new(),
             preview_width: 300.,
             preview_position: rf_core::previewpane::PreviewPos::Right,
@@ -1426,7 +1426,7 @@ impl Default for Settings {
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
-            accent_color: String::new(),
+            accent_color: "#0078D4".into(),
             open_rules: Vec::new(),
             run_in_background: false,
             show_perf_info: false,
@@ -1464,7 +1464,7 @@ impl Default for Settings {
             item_hover_details: true,
             launch_in_new_window: false,
             sessions_in_this_window: false,
-            dual_pane_new_tabs: false,
+            dual_pane_new_tabs: true,
             dual_pane_vertical: true,
             dual_pane_paths: true,
             dual_pane_tab_titles: false,
@@ -2839,8 +2839,8 @@ dock_own_notifications = 3
         assert_eq!(Settings::default().dock_magnify, DockMagnify::Full);
         // the user's own programs for a kind of file: none at first, and a list comes back from the file as it was written
         assert!(Settings::default().open_rules.is_empty());
-        // the accent: Windows' own until the user writes a colour, and a text that is no colour is none
-        assert!(Settings::default().accent_color.is_empty());
+        // the accent: blue by default, and a text that is no colour is none
+        assert_eq!(Settings::default().accent_color, "#0078D4");
         assert_eq!(Settings::parse_lenient("accent_color = '#F7630C'\n").unwrap().accent_color, "#F7630C");
         assert_eq!(rf_win::accent::parse_hex(&Settings::parse_lenient("accent_color = 'turuncu'\n").unwrap().accent_color), None);
         let rule = rf_core::openrules::OpenRule { exts: vec!["dll".into(), "sys".into()], programs: vec![r"C:\Araçlar\dnSpy.exe".into()], double_click: false };

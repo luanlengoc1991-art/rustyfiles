@@ -310,6 +310,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", DuplicateTab, None),
         KeyBinding::new("ctrl-alt-c", CopyPathQuoted, f),
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
+        KeyBinding::new("f3", ToggleDualPane, None),
         KeyBinding::new("ctrl-shift-d", ToggleDualPane, None),
         KeyBinding::new("f6", SwitchPane, None),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),

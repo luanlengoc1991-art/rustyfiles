@@ -1619,7 +1619,7 @@ impl Workspace {
         }
         self.activate(ix, window, cx);
         // Settings → "Open new tabs in dual pane"
-        if cx.global::<crate::settings::Settings>().dual_pane_new_tabs && self.tabs[ix].left.read(cx).location().path().is_some() {
+        if cx.global::<crate::settings::Settings>().dual_pane_new_tabs && !matches!(self.tabs[ix].left.read(cx).location(), Location::Settings) {
             self.toggle_dual_pane(window, cx);
         }
     }
@@ -4252,8 +4252,8 @@ impl Workspace {
                     .into_any_element()
                 }),
                 "dual" => extra("dual").then(|| {
-                    cmd("cb-dual", L::Columns2, "Çift panel  (Ctrl+Shift+D)", true, look("dual"), cx, |_, w, cx| w.dispatch_action(Box::new(ToggleDualPane), cx))
-                        .when(dual_on, |d| d.bg(p.selection))
+                    cmd("cb-dual", L::Columns2, "Çift panel  (F3 / Ctrl+Shift+D)", true, look("dual"), cx, |_, w, cx| w.dispatch_action(Box::new(ToggleDualPane), cx))
+                        .when(dual_on, |d| d.bg(p.selection).border_1().border_color(p.selection_border))
                         .into_any_element()
                 }),
                 "shelf" => extra("shelf").then(|| {
@@ -5941,7 +5941,7 @@ fn tooltip_text(id: &str) -> &'static str {
         "v-details" => t!("Detaylar  (Ctrl+Shift+1)"),
         "v-grid" => t!("Izgara  (Ctrl+Shift+2)"),
         "v-cols" => t!("Sütunlar  (Ctrl+Shift+3)"),
-        "v-dual" => t!("Çift panel  (Ctrl+Shift+D)"),
+        "v-dual" => t!("Çift panel  (F3 / Ctrl+Shift+D)"),
         "v-preview" => t!("Önizleme paneli  (Alt+P)"),
         "v-shelf" => t!("Raf"),
         _ => "",

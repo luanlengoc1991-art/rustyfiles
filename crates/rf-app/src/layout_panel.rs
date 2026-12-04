@@ -188,14 +188,31 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 window.refresh();
             }),
         ))
-        .child(row(
-            t!("Çift panel"),
-            crate::settings_view::switch("lt-dual", p, d, move |window, cx| {
-                dual2.set(!dual2.get());
-                let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx));
-                window.refresh();
-            }),
-        ))
+        .child(
+            h_flex()
+                .px_4()
+                .h(px(44.))
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().text_sm().child(t!("Çift panel").to_string()))
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.hover)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("F3 · Ctrl+Shift+D"),
+                )
+                .child(crate::settings_view::switch("lt-dual", p, d, move |window, cx| {
+                    dual2.set(!dual2.get());
+                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx));
+                    window.refresh();
+                })),
+        )
         .child(row(
             t!("Raf"),
             crate::settings_view::switch("lt-shelf", p, sh, move |window, cx| {
