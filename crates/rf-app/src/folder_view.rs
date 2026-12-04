@@ -8171,7 +8171,6 @@ fn tile_name_room(size: usize, compact: bool) -> f32 {
     let (row, padding, frame, gap) = if compact { (row - COMPACT_TILE_SAVE, 4., 0., 0.) } else { (row, 8., 4., 4.) };
     row - f32::from(GRID_GAP) - 2. - padding - (visual + frame) - gap
 }
-const DEFAULT_GRID_SIZE: u8 = 2;
 /// Details row heights for the "Size" slider (30 = the classic one; 22 = as tight as File Explorer's compact rows, asked for on Threads).
 pub(crate) const ROW_SIZES: [f32; 5] = [22., 30., 36., 44., 52.];
 /// The same with "Compact items" on (Explorer's compact view: its rows are 22 px at the default size).
@@ -8183,7 +8182,6 @@ const COMPACT_TILE_SAVE: f32 = 12.;
 /// A line of the List layout, and the same with compact spacing (8 px less, as a Details row of the middle size).
 const LIST_ROW: f32 = 32.;
 const LIST_ROW_COMPACT: f32 = 26.;
-const DEFAULT_ROW_SIZE: u8 = 1;
 
 const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(400);
 
