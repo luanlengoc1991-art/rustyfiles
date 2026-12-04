@@ -62,12 +62,21 @@ fn system_accent() -> Option<rf_win::accent::AccentPalette> {
     }
 }
 
+fn is_light_color(c: u32) -> bool {
+    let (r, g, b) = (((c >> 16) & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, (c & 0xFF) as f32);
+    (0.299 * r + 0.587 * g + 0.114 * b) > 155.0
+}
+
+fn accent_fg(c: u32) -> Hsla {
+    if is_light_color(c) { hexa(0x000000, 0.90) } else { hex(0xFFFFFF) }
+}
+
 impl Palette {
     // Fluent (Windows 11) values: chrome is Mica, content sits on one translucent layer,
     // selection is a quiet neutral fill plus an accent pill (see `selection_pill`), and the
     // accent is the user's own Windows accent color.
     pub fn light() -> Self {
-        let accent = system_accent().map(|a| a.dark1()).unwrap_or(0x005FB8);
+        let accent = rf_win::accent::override_color().unwrap_or_else(|| system_accent().map(|a| a.dark1()).unwrap_or(0x005FB8));
         Self {
             dark: false,
             window_bg: hexa(0xF3F3F3, 0.30),
@@ -86,7 +95,7 @@ impl Palette {
             text_secondary: hexa(0x000000, 0.62),
             text_tertiary: hexa(0x000000, 0.45),
             accent: hex(accent),
-            accent_text: hex(0xFFFFFF),
+            accent_text: accent_fg(accent),
             hover: hexa(0x000000, 0.04),
             pressed: hexa(0x000000, 0.07),
             selection: hexa(0x000000, 0.06),
@@ -125,7 +134,8 @@ impl Palette {
     }
 
     pub fn dark() -> Self {
-        let accent = system_accent().map(|a| a.light2()).unwrap_or(0x60CDFF);
+        // Keep a user-chosen accent at its exact vivid shade instead of washing it out with 36% white.
+        let accent = rf_win::accent::override_color().unwrap_or_else(|| system_accent().map(|a| a.light2()).unwrap_or(0x60CDFF));
         Self {
             dark: true,
             // a neutral wash over Mica: keeps its depth but tames a strongly colored wallpaper
@@ -148,8 +158,7 @@ impl Palette {
             text_secondary: hexa(0xFFFFFF, 0.70),
             text_tertiary: hexa(0xFFFFFF, 0.46),
             accent: hex(accent),
-            // Fluent: text on a light accent fill is dark
-            accent_text: hexa(0x000000, 0.90),
+            accent_text: accent_fg(accent),
             hover: hexa(0xFFFFFF, 0.06),
             pressed: hexa(0xFFFFFF, 0.10),
             selection: hexa(0xFFFFFF, 0.085),

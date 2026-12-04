@@ -1399,7 +1399,7 @@ impl Default for Settings {
             sidebar_hidden: Vec::new(),
             drive_places: Vec::new(),
             drive_place_icons: Vec::new(),
-            home_hidden: Vec::new(),
+            home_hidden: vec!["quick".into(), "tags".into()],
             home_split_drives: false,
             recent_cleared_ms: 0,
             search_history: Vec::new(),
@@ -1426,7 +1426,7 @@ impl Default for Settings {
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
-            accent_color: "#0078D4".into(),
+            accent_color: "#0A64D8".into(),
             open_rules: Vec::new(),
             run_in_background: false,
             show_perf_info: false,
@@ -1464,7 +1464,7 @@ impl Default for Settings {
             item_hover_details: true,
             launch_in_new_window: false,
             sessions_in_this_window: false,
-            dual_pane_new_tabs: true,
+            dual_pane_new_tabs: false,
             dual_pane_vertical: true,
             dual_pane_paths: true,
             dual_pane_tab_titles: false,
@@ -2839,8 +2839,8 @@ dock_own_notifications = 3
         assert_eq!(Settings::default().dock_magnify, DockMagnify::Full);
         // the user's own programs for a kind of file: none at first, and a list comes back from the file as it was written
         assert!(Settings::default().open_rules.is_empty());
-        // the accent: blue by default, and a text that is no colour is none
-        assert_eq!(Settings::default().accent_color, "#0078D4");
+        // the accent: deep blue by default, and a text that is no colour is none
+        assert_eq!(Settings::default().accent_color, "#0A64D8");
         assert_eq!(Settings::parse_lenient("accent_color = '#F7630C'\n").unwrap().accent_color, "#F7630C");
         assert_eq!(rf_win::accent::parse_hex(&Settings::parse_lenient("accent_color = 'turuncu'\n").unwrap().accent_color), None);
         let rule = rf_core::openrules::OpenRule { exts: vec!["dll".into(), "sys".into()], programs: vec![r"C:\Araçlar\dnSpy.exe".into()], double_click: false };
