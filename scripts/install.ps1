@@ -115,6 +115,57 @@ foreach ($n in 'rustyfiles.exe', 'directlook.exe') {
     }
 }
 
+function Set-ShortcutAppId([string]$lnkPath, [string]$appId) {
+    if (-not ("RfShortcutAppId" -as [type])) {
+        Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class RfShortcutAppId {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    struct PROPVARIANT {
+        [FieldOffset(0)] public ushort vt;
+        [FieldOffset(8)] public IntPtr pwszVal;
+    }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        int GetCount(out uint cProps);
+        int GetAt(uint iProp, out PROPERTYKEY pkey);
+        int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+        int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+        int Commit();
+    }
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink {}
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, IntPtr dwItem2);
+    public static void Set(string path, string appId) {
+        var link = new ShellLink();
+        var file = (IPersistFile)link;
+        file.Load(path, 2); // STGM_READWRITE
+        var store = (IPropertyStore)link;
+        var key = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+        var pv = new PROPVARIANT { vt = 31, pwszVal = Marshal.StringToCoTaskMemUni(appId) }; // VT_LPWSTR
+        try {
+            Marshal.ThrowExceptionForHR(store.SetValue(ref key, ref pv));
+            Marshal.ThrowExceptionForHR(store.Commit());
+        } finally {
+            Marshal.FreeCoTaskMem(pv.pwszVal);
+        }
+        file.Save(path, true);
+        Marshal.ReleaseComObject(link);
+        SHChangeNotify(0x00002000, 0x0005, path, IntPtr.Zero);
+    }
+}
+"@
+    }
+    [RfShortcutAppId]::Set($lnkPath, $appId)
+}
+
+$appId = "velopack.rustyfiles"
+$taskbarLnk = Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\rustyfiles.lnk"
 $shell = New-Object -ComObject WScript.Shell
 foreach ($lnkPath in @($startMenu) + $(if ($Desktop) { @($desktopLnk) } else { @() })) {
     $lnk = $shell.CreateShortcut($lnkPath)
@@ -122,6 +173,15 @@ foreach ($lnkPath in @($startMenu) + $(if ($Desktop) { @($desktopLnk) } else { @
     $lnk.WorkingDirectory = $dest
     $lnk.Description = "rustyfiles - a fast file manager"
     $lnk.Save()
+    Set-ShortcutAppId $lnkPath $appId
+}
+if (Test-Path $taskbarLnk) {
+    $lnk = $shell.CreateShortcut($taskbarLnk)
+    $lnk.TargetPath = Join-Path $dest "rustyfiles.exe"
+    $lnk.WorkingDirectory = $dest
+    $lnk.Description = "rustyfiles - a fast file manager"
+    $lnk.Save()
+    Set-ShortcutAppId $taskbarLnk $appId
 }
 if ($Default) {
     $app = Join-Path $dest "rustyfiles.exe"
