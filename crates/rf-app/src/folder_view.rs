@@ -124,6 +124,10 @@ const TIP_LABEL_W: f32 = 96.;
 /// agree on what a page is.
 const PAGE_STEP: isize = 20;
 
+/// How long the pointer rests on an item before its details card comes. The toolkit's own half second showed the card on
+/// every short stop of the pointer while moving through a folder (felt as disturbing, 2026-12-05); a second is about what File Explorer's own tip takes.
+const ITEM_TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// The card an item shows when the pointer rests on it: its name with a dot in its kind's colour, then its details as a table
 /// with the labels dimmed, so that the eye finds the value it is after, and its Git state spelled out.
 ///
@@ -843,6 +847,9 @@ pub struct FolderView {
     settings_scroll: ScrollHandle,
     /// A wheel click's auto-scroll while it runs (see [`FolderView::begin_autoscroll`]).
     autoscroll: Option<AutoScroll>,
+    /// A drag held near the list's top or bottom edge: the scroll's speed (pixels a frame, negative up) and when a drag event
+    /// last said so. See [`FolderView::drag_near_edge`].
+    drag_edge: Option<(f32, Instant)>,
     /// The Details columns this folder was given in it (see [`FolderView::col_prefs`]); `None`: those of Settings.
     own_cols: Option<crate::settings::ColumnPrefs>,
     pub focus: FocusHandle,
@@ -1151,6 +1158,7 @@ impl FolderView {
             scroll: UniformListScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             autoscroll: None,
+            drag_edge: None,
             own_cols: None,
             focus: cx.focus_handle(),
             reselect: None,
@@ -1552,7 +1560,7 @@ impl FolderView {
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, cx)))
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p))
                     // (not while a menu is open: the details stood behind the right-click menu, a Discord report)
-                    .when(item_tips, |d| d.tooltip(move |w, cx| {
+                    .when(item_tips, |d| d.tooltip_show_delay(ITEM_TIP_DELAY).tooltip(move |w, cx| {
                             let media: HoverMedia = tip_path.as_ref().and_then(|path| hover_media_cache().lock().get(path).cloned()).map(|m| (*m).clone()).unwrap_or_default();
                             let (entry, path, size) = (tip_entry.clone(), tip_path.clone(), tip_folder_size.clone());
                             gpui_kit::component::tooltip::Tooltip::element(move |window, _| item_tip_card(&entry, path.as_ref(), size.clone(), &media, tip_git, &Palette::for_window(window))).build(w, cx)
@@ -4373,7 +4381,7 @@ impl FolderView {
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, cx)))
             .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
             // (not while a menu is open: the details stood behind the right-click menu, a Discord report)
-            .when(item_tips, |d| d.tooltip(move |w, cx| {
+            .when(item_tips, |d| d.tooltip_show_delay(ITEM_TIP_DELAY).tooltip(move |w, cx| {
                     let media: HoverMedia = tip_path.as_ref().and_then(|path| hover_media_cache().lock().get(path).cloned()).map(|m| (*m).clone()).unwrap_or_default();
                     let (entry, path, size) = (tip_entry.clone(), tip_path.clone(), tip_folder_size.clone());
                     gpui_kit::component::tooltip::Tooltip::element(move |window, _| item_tip_card(&entry, path.as_ref(), size.clone(), &media, tip_git, &Palette::for_window(window))).build(w, cx)
@@ -5605,6 +5613,52 @@ impl FolderView {
         .detach();
     }
 
+    /// A drag over the list, `speed` pixels a frame from [`drag_edge_speed`] (0: away from the edges). Near an edge the list scrolls
+    /// by itself while the drag stays there, as File Explorer's does.
+    ///
+    /// WHY (Discord, 2026-12-04: "If the list too long, dragging the files not scrolling automatically"). A file dragged to a folder
+    /// further down a long list could not reach it: the wheel does not turn while a drag holds the button, so the drag had to be
+    /// given up. Windows' drag loop repeats the drag-over event while the pointer rests, but not in a steady rhythm, so the scroll
+    /// runs on a timer of its own and stops once no drag event has come for a moment (the drag left the list, or ended).
+    fn drag_near_edge(&mut self, speed: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if speed == 0. {
+            self.drag_edge = None;
+            return;
+        }
+        let running = self.drag_edge.is_some();
+        self.drag_edge = Some((speed, Instant::now()));
+        if running || self.view_mode == ViewMode::Columns {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let go = this
+                    .update(cx, |v, cx| {
+                        let Some((speed, seen)) = v.drag_edge else { return false };
+                        // (no drag event for a while: the drag has left the list or ended)
+                        if seen.elapsed() > Duration::from_millis(300) {
+                            v.drag_edge = None;
+                            return false;
+                        }
+                        let handle = v.scroll.0.borrow().base_handle.clone();
+                        let (off, max) = (handle.offset(), handle.max_offset());
+                        let y = (f32::from(off.y) - speed).clamp(-f32::from(max.y), 0.);
+                        if (y - f32::from(off.y)).abs() > f32::EPSILON {
+                            handle.set_offset(point(off.x, px(y)));
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// One frame of the auto-scroll: false when it has ended.
     fn autoscroll_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(a) = &self.autoscroll else { return false };
@@ -6796,7 +6850,7 @@ impl FolderView {
                 })
                 .children(prop_cells)))
                 // (not while a menu is open: the details stood behind the right-click menu, a Discord report)
-                .when(item_tips, |d| d.tooltip(move |w, cx| {
+                .when(item_tips, |d| d.tooltip_show_delay(ITEM_TIP_DELAY).tooltip(move |w, cx| {
                         let media: HoverMedia = tip_path.as_ref().and_then(|path| hover_media_cache().lock().get(path).cloned()).map(|m| (*m).clone()).unwrap_or_default();
                         let (entry, path, size) = (tip_entry.clone(), tip_path.clone(), tip_folder_size.clone());
                         gpui_kit::component::tooltip::Tooltip::element(move |window, _| item_tip_card(&entry, path.as_ref(), size.clone(), &media, tip_git, &Palette::for_window(window))).build(w, cx)
@@ -7092,7 +7146,7 @@ impl FolderView {
                             cx.notify();
                         }
                     }))
-                    .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
                         // (only while the pointer is over the list: every listener hears every move, and the tree's or a tab's
                         // own effect must not be overwritten by the list's)
                         if ev.bounds.contains(&ev.event.position)
@@ -7100,8 +7154,15 @@ impl FolderView {
                         {
                             show_drop_effect(ev.drag(cx).paths(), &dir);
                         }
+                        let speed = if ev.bounds.contains(&ev.event.position) {
+                            drag_edge_speed(f32::from(ev.event.position.y - ev.bounds.top()), f32::from(ev.bounds.size.height))
+                        } else {
+                            0.
+                        };
+                        this.drag_near_edge(speed, window, cx);
                     }))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.drag_edge = None;
                         if let Some(dir) = this.current_dir() {
                             crate::workspace::drop_files(paths, dir, cx);
                         } else if let Some(dest) = this.shell_dest() {
@@ -8586,6 +8647,21 @@ struct AutoScroll {
 
 /// How far the list moves in one frame (16 ms) for the pointer `dy` pixels below the spot of the wheel click (above: negative). Still
 /// within a small circle around it, then faster the farther the pointer goes, with a ceiling.
+/// How fast a drag scrolls the list, in pixels a frame: 0 away from the edges, faster the nearer the pointer is to the top
+/// (negative: up) or the bottom edge (positive). `y` is the pointer's distance from the list's top, `height` the list's height. Pure.
+pub(crate) fn drag_edge_speed(y: f32, height: f32) -> f32 {
+    // the band at each edge that scrolls, smaller on a short list so that its middle still takes a drop
+    let band = (height / 5.).clamp(12., 48.);
+    const FASTEST: f32 = 18.;
+    if y < band {
+        -FASTEST * (1. - y.max(0.) / band).max(0.15)
+    } else if y > height - band {
+        FASTEST * (1. - (height - y).max(0.) / band).max(0.15)
+    } else {
+        0.
+    }
+}
+
 pub(crate) fn autoscroll_step(dy: f32) -> f32 {
     const STILL: f32 = 12.;
     let d = dy.abs() - STILL;
@@ -9459,5 +9535,18 @@ mod autoscroll_tests {
         assert!(near > 0. && far > near, "{near} {far}");
         assert_eq!(super::autoscroll_step(-200.), -far, "above: the same speed upwards");
         assert!(super::autoscroll_step(5000.) <= 120.);
+    }
+
+    /// Discord, 2026-12-04: a drag near the list's top or bottom edge scrolls it, faster nearer the edge; the middle stays still.
+    #[test]
+    fn a_drag_near_an_edge_scrolls_the_list_and_the_middle_does_not() {
+        let h = 600.;
+        assert_eq!(super::drag_edge_speed(300., h), 0., "the middle");
+        assert!(super::drag_edge_speed(2., h) < 0., "the top edge scrolls up");
+        assert!(super::drag_edge_speed(598., h) > 0., "the bottom edge scrolls down");
+        assert!(super::drag_edge_speed(2., h).abs() > super::drag_edge_speed(40., h).abs(), "faster nearer the edge");
+        assert_eq!(super::drag_edge_speed(60., h), 0., "outside the band");
+        // a short list keeps a middle that takes a drop
+        assert_eq!(super::drag_edge_speed(50., 100.), 0.);
     }
 }

@@ -1303,7 +1303,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         move || {
             type Set = fn(&mut Settings, bool);
-            let rows: [(&str, bool, Set); 16] = [
+            let rows: [(&str, bool, Set); 18] = [
                 (t!("Yeni sekmede aç"), m.open_in_new_tab, |s, v| s.menu.open_in_new_tab = v),
                 (t!("Yeni sekmede arka planda aç"), m.open_in_background_tab, |s, v| s.menu.open_in_background_tab = v),
                 (t!("Yeni pencerede aç"), m.open_in_new_window, |s, v| s.menu.open_in_new_window = v),
@@ -1311,11 +1311,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 (t!("Kısayol oluştur"), m.create_shortcut, |s, v| s.menu.create_shortcut = v),
                 (t!("Kenar çubuğuna sabitle"), m.pin, |s, v| s.menu.pin = v),
                 (t!("Sıkıştır / Çıkar"), m.compress, |s, v| s.menu.compress = v),
+                (t!("Dönüştür"), m.convert, |s, v| s.menu.convert = v),
                 (t!("Etiketler"), m.tags, |s, v| s.menu.tags = v),
                 (t!("Seç"), m.select, |s, v| s.menu.select = v),
                 (t!("Rafa ekle"), m.shelf, |s, v| s.menu.shelf = v),
                 (t!("Terminalde aç"), m.terminal, |s, v| s.menu.terminal = v),
                 (t!("Gönder"), m.send_to, |s, v| s.menu.send_to = v),
+                (t!("Yazdır"), m.print, |s, v| s.menu.print = v),
                 (t!("Aç"), m.open, |s, v| s.menu.open = v),
                 (t!("Özellikler"), m.properties, |s, v| s.menu.properties = v),
                 (t!("Yenile"), m.refresh, |s, v| s.menu.refresh = v),
@@ -2151,6 +2153,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     (93, t!("Küçük").into()),
                     (100, t!("Normal").into()),
                     (112, t!("Büyük").into()),
+                    (125, t!("Çok büyük").into()),
                 ],
                 |s, v| s.sidebar_text_percent = v as u16,
             ),
@@ -2367,7 +2370,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             u32::from(s.text_percent),
             // (four steps since issue 89: "a font size in between small and normal". What was Small is Extra small, at the same
             // size, so nobody's text changes; the new step is 13 px where Normal is 14.)
-            vec![(87, t!("Çok küçük").into()), (93, t!("Küçük").into()), (100, t!("Normal").into()), (112, t!("Büyük").into())],
+            // (a fifth since issue 1105: "an extra-large font size")
+            vec![(87, t!("Çok küçük").into()), (93, t!("Küçük").into()), (100, t!("Normal").into()), (112, t!("Büyük").into()), (125, t!("Çok büyük").into())],
             |s, v| s.text_percent = v as u16,
         ),
     )));
@@ -4414,7 +4418,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Uyarılar ve hatalar rustyfiles.log dosyasına yazılır (en çok 1 MB; dolunca eskisi .old olur). Bir sorunu bildirirken eklenebilir.")),
             button("log-open", p, t!("Klasörde göster"), |_, cx| {
                 if let Some(path) = crate::logfile::path() {
-                    crate::workspace::route_ipc(format!("{}{}", crate::workspace::SELECT_PREFIX, path.display()), cx);
+                    // (after this window's own update: a window cannot be given a tab while it handles the click, and a second
+                    // window was made instead: see `workspace::show_in_folder_from`)
+                    cx.defer(move |cx| crate::workspace::route_ipc(format!("{}{}", crate::workspace::SELECT_TAB_PREFIX, path.display()), cx));
                 }
             }),
         ),
@@ -4441,7 +4447,8 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Checking => t!("Denetleniyor…").to_string(),
         State::UpToDate => t!("rustyfiles güncel.").to_string(),
         State::Available(v) => format!("{} {v}", t!("Yeni sürüm var:")),
-        State::Downloading(v, pct) => format!("{} {v} · %{pct}", t!("İndiriliyor:")),
+        // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
+        State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
         State::Ready(v) => format!("{} {v}. {}", t!("İndirildi:"), t!("Yeniden başlatınca uygulanır.")),
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };

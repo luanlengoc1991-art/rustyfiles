@@ -415,6 +415,8 @@ pub fn on_drive(path: &std::path::Path, letter: char) -> bool {
 /// window lets go of it — panes on that drive go Home (their folder watchers, size walks and
 /// listings stop), its previews close, queued thumbnails are dropped.
 pub fn release_drive(letter: char, cx: &mut App) {
+    // the name index too: a drive with no change journal (exFAT) is followed with a watcher on its root, which held it (issue 622)
+    rf_win::indexer::release_drive(letter);
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
@@ -833,6 +835,28 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     let made = crate::open_main_window_in_front(start, cx).is_some();
     crate::shell::desktop::open::mark("main: a new window was made for the place");
     made
+}
+
+/// A file shown in its folder, selected, in a new tab of the window the request came from (`from`). When that window is no file
+/// manager window (the Downloads window of its own), a window is picked as for any request ([`route_ipc`]). Call it OUTSIDE every
+/// window's update (deferred).
+///
+/// WHY (HyperDownload issue 1, twice: "Show in folder still opens a tab in a new window instead of opening a tab in the current
+/// window"). The button's handler runs inside its own window's update, and `route_ipc` updates the window it picks: the very
+/// window that was being updated could not be updated again, the loop found no other one, and a new window was made. So with one
+/// window open, which is the usual case, the button always opened a second one.
+pub fn show_in_folder_from(from: AnyWindowHandle, file: &Path, cx: &mut App) {
+    let (loc, select) = parse_launch(&format!("{SELECT_PREFIX}{}", file.display()));
+    let here = cx
+        .try_global::<OpenWorkspaces>()
+        .and_then(|g| g.0.iter().find(|(h, _)| *h == from).and_then(|(_, ws)| ws.upgrade()))
+        .filter(|ws| ws.read(cx).picker.is_none());
+    if let Some(ws) = here
+        && from.update(cx, |_, window, cx| ws.update(cx, |w, cx| w.open_tab_selecting(loc, select, window, cx))).is_ok()
+    {
+        return;
+    }
+    route_ipc(format!("{SELECT_TAB_PREFIX}{}", file.display()), cx);
 }
 
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
@@ -4648,7 +4672,12 @@ impl Workspace {
                 if !matches!(r, Some(Ok(()))) || still {
                     log::warn!("sidebar: {letter}: could not be removed safely: {r:?} (still there: {still})");
                     crate::log_drive_holders(letter);
-                    crate::prompt::notice(crate::i18n::t("Güvenle çıkar"), crate::i18n::t("Kullanımda: açık dosyaları kapatıp yeniden deneyin").to_string(), window, cx);
+                    // (what Windows said about the refusal, when it said something: who holds the disk)
+                    let why = match &r {
+                        Some(Err(e)) => format!("\n{e}"),
+                        _ => String::new(),
+                    };
+                    crate::prompt::notice(crate::i18n::t("Güvenle çıkar"), format!("{}{why}", crate::i18n::t("Kullanımda: açık dosyaları kapatıp yeniden deneyin")), window, cx);
                 }
             });
         })
@@ -5300,7 +5329,8 @@ impl Workspace {
             col = col.child(self.sidebar_item(
                 ("sb-drive-place", i).into(),
                 icon,
-                theme::kind_color(crate::icons::Category::Folder, p.dark),
+                // in the accent like the other places' icons, not the folder kind's fixed yellow (issue 408, jed84 on 1.0.7)
+                p.accent,
                 name,
                 loc,
                 active,

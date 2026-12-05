@@ -345,6 +345,7 @@
 "Move here": "移到此处",
 "Hide this place": "隐藏此位置",
 "Eject": "弹出",
+"Ejecting…": "正在弹出…",
 "Stop": "停止",
 "Make sure both devices show the same code. Paired devices can send each other files without asking.": "请确认两台设备显示的代码相同。已配对的设备之间可以直接互传文件，无需再次询问。",
 "No devices nearby": "附近没有设备",

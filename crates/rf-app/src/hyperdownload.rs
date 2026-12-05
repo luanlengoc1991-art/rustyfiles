@@ -32,11 +32,27 @@ const HOST_KEYS: &[&str] = &[
 /// rustyfiles' data folder, the Downloads folder and its own exe, so that the host started by a browser finds the same running
 /// program and shows its downloads here) and the browsers' registration of the host (current user's registry, its own keys only).
 pub fn register_host() {
+    register_host_with(&crate::settings::Settings::load())
+}
+
+/// What `host.json` says: the add-on's data folder, the folder downloads go to (`settings`' own, else Windows' Downloads) and
+/// the rustyfiles that shows them.
+fn host_file(settings: &crate::settings::Settings, data: &Path, me: Option<&Path>) -> Value {
+    let downloads = download_folder(settings).unwrap_or_else(|| data.to_path_buf());
+    json!({ "data": data, "downloads": downloads, "rustyfiles": me })
+}
+
+/// [`register_host`] with the settings as they are NOW.
+///
+/// WHY (HyperDownload issue 1: "Files get downloaded in the default download folder even after changing the download folder
+/// destination"). A change in Settings is saved on a thread of its own, and the registration made right after it read the
+/// settings back from the file: mostly the file as it was BEFORE the change, so `host.json` kept the old folder until some later
+/// start of the add-on wrote it again. The page now hands over the settings it has just changed.
+pub fn register_host_with(settings: &crate::settings::Settings) {
     let (Some(exe), Some(data)) = (crate::addons::program(ID), data_dir()) else { return };
     let Some(dir) = exe.parent() else { return };
-    let downloads = download_folder(&crate::settings::Settings::load()).unwrap_or_else(|| data.clone());
     let me = std::env::current_exe().ok();
-    let host = json!({ "data": data, "downloads": downloads, "rustyfiles": me });
+    let host = host_file(settings, &data, me.as_deref());
     let _ = std::fs::write(dir.join("host.json"), serde_json::to_vec_pretty(&host).unwrap_or_default());
     let origins: Vec<String> = EXTENSION_IDS.iter().map(|id| format!("chrome-extension://{id}/")).collect();
     let manifest = json!({ "name": HOST_NAME, "description": "HyperDownload, the download manager of rustyfiles", "path": exe, "type": "stdio", "allowed_origins": origins });
@@ -95,6 +111,29 @@ pub fn unregister_host() {
             let _ = k.remove_tree(HOST_NAME);
         }
     }
+}
+
+/// A browser the extension can be loaded into by hand: its name and its program.
+pub struct Browser {
+    pub name: &'static str,
+    pub exe: PathBuf,
+}
+
+/// The Chromium browsers installed here (the ones the host is registered for and Windows knows a program path of). Firefox is
+/// not among them: it takes the extension as a package of its own, another way (the add-on's README).
+pub fn browsers() -> Vec<Browser> {
+    const KNOWN: [(&str, &str); 3] = [("Chrome", "chrome.exe"), ("Edge", "msedge.exe"), ("Brave", "brave.exe")];
+    KNOWN.iter().filter_map(|&(name, exe)| app_path(exe).map(|exe| Browser { name, exe })).collect()
+}
+
+/// A program's path from Windows' "App Paths" (the user's entry first, then the machine's), when the file is there.
+fn app_path(exe: &str) -> Option<PathBuf> {
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+    [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
+        .iter()
+        .find_map(|root| root.open(&key).ok()?.get_string("").ok())
+        .map(|p| PathBuf::from(p.trim().trim_matches('"')))
+        .filter(|p| p.is_file())
 }
 
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
@@ -611,6 +650,23 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
 mod tests {
     use super::*;
 
+    /// HyperDownload issue 1: the host file says the folder the settings HAVE, not the one a file read back a moment later had.
+    #[test]
+    fn the_host_file_names_the_folder_chosen_in_settings() {
+        let data = Path::new("data-folder");
+        let mut s = crate::settings::Settings::default();
+        s.hd_downloads = "chosen-folder".into();
+        let host = host_file(&s, data, Some(Path::new("rustyfiles.exe")));
+        assert_eq!(host["downloads"], json!("chosen-folder"));
+        assert_eq!(host["data"], json!("data-folder"));
+        assert_eq!(host["rustyfiles"], json!("rustyfiles.exe"));
+        // none chosen: Windows' Downloads folder (or the data folder where Windows names none), never an empty text
+        s.hd_downloads = "  ".into();
+        let host = host_file(&s, data, None);
+        assert!(host["downloads"].as_str().is_some_and(|d| !d.trim().is_empty()));
+        assert_ne!(host["downloads"], json!("chosen-folder"));
+    }
+
     #[test]
     fn a_status_is_read_from_arias_strings() {
         let v = json!({ "status": "active", "totalLength": "1000", "completedLength": "250", "downloadSpeed": "50",
@@ -661,7 +717,7 @@ mod e2e {
         // the add-on, installed as the Add-ons page does it
         use sha2::Digest;
         let sha: String = sha2::Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "HyperDownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), files: Default::default() };
+        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "HyperDownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default() };
         info.files.insert(crate::addons::arch().into(), crate::addons::FileRef { url: zip.display().to_string(), sha256: sha, size: 0 });
         crate::addons::install(&info, &|_, _| {}, &|| false).unwrap();
         // a server: 3 MB with ranges

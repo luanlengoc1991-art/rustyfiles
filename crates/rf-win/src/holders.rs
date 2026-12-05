@@ -17,14 +17,18 @@
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW};
+use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, QueryDosDeviceW};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
+    fn NtQueryObject(handle: *mut c_void, class: u32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
 }
+
+/// `ObjectNameInformation`.
+const OBJECT_NAME: u32 = 1;
 
 /// `SystemExtendedHandleInformation`.
 const HANDLES_CLASS: u32 = 64;
@@ -55,11 +59,43 @@ fn skipped(access: u32) -> bool {
 /// The lines for the log: what each of rustyfiles' processes holds open on drive `letter`. Empty when nothing is held by us.
 pub fn own_handles_on(letter: char) -> Vec<String> {
     let prefix = format!(r"\\?\{}:", letter.to_ascii_uppercase());
-    handles_of(&our_processes(), &prefix)
+    handles_of(&processes(true), &prefix, volume_device(letter).as_deref()).0
 }
 
-/// (process id, image name) of every running program of ours.
-fn our_processes() -> Vec<(u32, String)> {
+/// The same for EVERY process this one may look into, for a measurement by hand (`examples/holders_probe`): the lines, and the
+/// names of the processes that could not be looked into (another user's, the system's, an elevated one).
+pub fn all_handles_on(letter: char) -> (Vec<String>, Vec<String>) {
+    let prefix = format!(r"\\?\{}:", letter.to_ascii_uppercase());
+    handles_of(&processes(false), &prefix, volume_device(letter).as_deref())
+}
+
+/// The kernel's name of drive `letter`'s volume (`\Device\HarddiskVolume7`).
+fn volume_device(letter: char) -> Option<String> {
+    let name = crate::wide::wide(format!("{}:", letter.to_ascii_uppercase()));
+    let mut buf = [0u16; 512];
+    // SAFETY: the name is a NUL-ended string that lives through the call; the buffer's length is its own
+    let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut buf)) } as usize;
+    (n > 0).then(|| crate::wide::from_wide(&buf))
+}
+
+/// The kernel's name of what a handle is open on. Asked only of a disk file's handle (see the top of this file about pipes).
+fn object_name(h: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 2048];
+    let mut got = 0u32;
+    // SAFETY: the buffer is 4096 bytes and the call is told so; it writes a UNICODE_STRING (length in bytes, a pointer into the
+    // same buffer) followed by the letters
+    let status = unsafe { NtQueryObject(h.0, OBJECT_NAME, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32, &mut got) };
+    if status < 0 {
+        return None;
+    }
+    let bytes = buf[0] as usize;
+    // (the header is 16 bytes on a 64-bit system: two lengths, padding, the pointer)
+    let first = 16 / 2;
+    (bytes > 0 && first + bytes / 2 <= buf.len()).then(|| String::from_utf16_lossy(&buf[first..first + bytes / 2]))
+}
+
+/// (process id, image name) of every running program: of ours only, or of all.
+fn processes(ours: bool) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     // SAFETY: the snapshot handle is used and closed here; `dwSize` is set as the API asks.
     unsafe {
@@ -68,7 +104,7 @@ fn our_processes() -> Vec<(u32, String)> {
         let mut more = Process32FirstW(snap, &mut e).is_ok();
         while more {
             let name = crate::wide::from_wide(&e.szExeFile);
-            if OURS.iter().any(|o| name.eq_ignore_ascii_case(o)) {
+            if !ours || OURS.iter().any(|o| name.eq_ignore_ascii_case(o)) {
                 out.push((e.th32ProcessID, name));
             }
             more = Process32NextW(snap, &mut e).is_ok();
@@ -79,13 +115,16 @@ fn our_processes() -> Vec<(u32, String)> {
 }
 
 /// The disk files the given processes hold open whose path begins with `prefix` (compared without regard to case), one line each:
-/// `name (pid): path [access]`.
-fn handles_of(processes: &[(u32, String)], prefix: &str) -> Vec<String> {
+/// `name (pid): path [access]`. A handle on the volume itself (`device`: opened as `\\.\D:`, as a program does to read the change
+/// journal or the disk's layout) has no path and is named as that: it keeps a drive from being removed just the same, and was
+/// invisible here until 2026-12-05. The second list: the processes that could not be opened.
+pub(crate) fn handles_of(processes: &[(u32, String)], prefix: &str, device: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut lines = Vec::new();
+    let mut closed = Vec::new();
     if processes.is_empty() {
-        return lines;
+        return (lines, closed);
     }
-    let Some(table) = handle_table() else { return lines };
+    let Some(table) = handle_table() else { return (lines, closed) };
     // SAFETY: `table` holds what the system wrote: a count, a reserved word, then that many entries; the count is checked against
     // the buffer's length before an entry is read.
     let count = unsafe { *(table.as_ptr() as *const usize) };
@@ -96,7 +135,10 @@ fn handles_of(processes: &[(u32, String)], prefix: &str) -> Vec<String> {
     let me = unsafe { GetCurrentProcess() };
     for (pid, name) in processes {
         // SAFETY: a handle to one of our own processes, closed below
-        let Ok(process) = (unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, *pid) }) else { continue };
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, *pid) }) else {
+            closed.push(format!("{name} ({pid})"));
+            continue;
+        };
         for i in 0..count {
             // SAFETY: `i < count`, and `count` entries lie inside the buffer (checked above); read unaligned, as a byte buffer gives
             let e = unsafe { std::ptr::read_unaligned(table.as_ptr().add(first + i * size) as *const Entry) };
@@ -118,6 +160,11 @@ fn handles_of(processes: &[(u32, String)], prefix: &str) -> Vec<String> {
                         if path.to_lowercase().starts_with(&prefix) {
                             lines.push(format!("{name} ({pid}): {path} [{}]", what(e.access)));
                         }
+                    } else if n == 0
+                        && let Some(device) = device
+                        && object_name(copy).is_some_and(|o| o.eq_ignore_ascii_case(device))
+                    {
+                        lines.push(format!("{name} ({pid}): the volume itself, opened as a device [access {:#010x}]", e.access));
                     }
                 }
                 let _ = CloseHandle(copy);
@@ -128,7 +175,7 @@ fn handles_of(processes: &[(u32, String)], prefix: &str) -> Vec<String> {
             let _ = CloseHandle(process);
         }
     }
-    lines
+    (lines, closed)
 }
 
 /// What a handle's access rights say it is for, in words (with the number).
@@ -176,13 +223,30 @@ mod tests {
         let held = std::fs::File::open(&file).unwrap();
         let me = [(std::process::id(), "this test".to_string())];
         let prefix = format!(r"\\?\{}", std::fs::canonicalize(&dir).unwrap().to_string_lossy().trim_start_matches(r"\\?\"));
-        let lines = handles_of(&me, &prefix);
+        let (lines, _) = handles_of(&me, &prefix, None);
         assert!(lines.iter().any(|l| l.starts_with("this test (") && l.to_lowercase().contains("held.txt")), "{lines:?}");
         drop(held);
-        let lines = handles_of(&me, &prefix);
+        let (lines, _) = handles_of(&me, &prefix, None);
         assert!(!lines.iter().any(|l| l.to_lowercase().contains("held.txt")), "{lines:?}");
-        assert!(handles_of(&me, r"\\?\Q:\no such place").is_empty());
+        assert!(handles_of(&me, r"\\?\Q:\no such place", None).0.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that opens the volume itself (the change journal's readers do) holds the drive as much as an open file does.
+    #[test]
+    fn a_volume_opened_as_a_device_is_listed_too() {
+        let letter = std::env::temp_dir().to_string_lossy().chars().next().unwrap();
+        let device = volume_device(letter).expect("the temp folder's drive has a device name");
+        assert!(device.starts_with(r"\Device\"), "{device}");
+        // (opened with no access rights asked: allowed to any user, and it is the object that counts here)
+        use std::os::windows::fs::OpenOptionsExt;
+        let Ok(volume) = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(format!(r"\\.\{letter}:")) else { return };
+        let me = [(std::process::id(), "this test".to_string())];
+        let (lines, _) = handles_of(&me, &format!(r"\\?\{letter}:"), Some(&device));
+        assert!(lines.iter().any(|l| l.contains("the volume itself")), "{lines:?}");
+        drop(volume);
+        let (lines, _) = handles_of(&me, &format!(r"\\?\{letter}:"), Some(&device));
+        assert!(!lines.iter().any(|l| l.contains("the volume itself")), "{lines:?}");
     }
 
     #[test]
