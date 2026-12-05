@@ -78,6 +78,16 @@ pub struct LookWindow {
     user_size: Option<(f32, f32)>,
     /// Az önce biz boyutladık: bu süre içindeki boyut değişikliği bizimdir, kullanıcının değil.
     resizing_until: Option<std::time::Instant>,
+    /// Shared thumbnail cache for Multi-Media Gallery Grid and bottom filmstrip.
+    images: Entity<crate::image_cache::ImageCache>,
+    /// True when showing the Multi-Media Gallery Grid (all images & videos together).
+    gallery_mode: bool,
+    gallery_filter: super::viewers::gallery::GalleryFilter,
+    gallery_tile_px: f32,
+    /// Optional explicit selection list (opened from multi-selection in rustyfiles); `None` = whole parent folder.
+    media_list: Option<Vec<PathBuf>>,
+    /// Compact bottom thumbnail filmstrip in Single Image view.
+    filmstrip: bool,
 }
 
 /// Dosyanın klasöründe değişiklik oldu: yeniden yüklensin mi? Silinme ya da geri gelme her zaman
@@ -153,6 +163,8 @@ impl LookWindow {
         topmost: bool,
         viewer: Box<dyn Viewer>,
         prepared: Prepared,
+        images: Entity<crate::image_cache::ImageCache>,
+        gallery: Option<Vec<PathBuf>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -191,6 +203,7 @@ impl LookWindow {
                 this.programmatic = now;
             }
         }));
+        subs.push(cx.observe(&images, |_, _, cx| cx.notify()));
         let focus = cx.focus_handle();
         let focus_on_open = cx.global::<LookSettings>().look_focus_on_open || super::LookManager::is_standalone(cx);
         if focus_on_open {
@@ -225,6 +238,8 @@ impl LookWindow {
             })
             .detach();
         }
+        let gallery_mode = gallery.is_some();
+        let gallery_tile_px = super::viewers::gallery::default_tile_px(gallery.as_ref().map_or(16, Vec::len));
         let title = file_title(&path);
         let mut v = Self {
             path,
@@ -249,6 +264,12 @@ impl LookWindow {
             programmatic: (0.0, 0.0),
             user_size: None,
             resizing_until: None,
+            images,
+            gallery_mode,
+            gallery_filter: super::viewers::gallery::GalleryFilter::All,
+            gallery_tile_px,
+            media_list: gallery,
+            filmstrip: true,
         };
         let b = window.bounds();
         v.programmatic = (f32::from(b.size.width), f32::from(b.size.height));
@@ -373,7 +394,88 @@ impl LookWindow {
         }));
     }
 
+    pub(crate) fn clear_gallery_mode(&mut self) {
+        self.gallery_mode = false;
+        self.media_list = None;
+    }
+
+    pub(crate) fn open_gallery_list(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.viewer.cleanup();
+        self.viewer = Box::new(Opening);
+        self._loading = None;
+        self.busy = false;
+        self.path = paths[0].clone();
+        self.gallery_tile_px = super::viewers::gallery::default_tile_px(paths.len());
+        self.gallery_filter = super::viewers::gallery::GalleryFilter::All;
+        self.media_list = Some(paths);
+        self.gallery_mode = true;
+        self.overlay_titlebar = false;
+        self.drag_by_body = false;
+        self.more_open = false;
+        let n = self.media_list.as_ref().map_or(0, Vec::len);
+        self.title = format!("Thư viện ảnh & video ({n} mục)").into();
+        window.set_window_title(&self.title);
+        cx.notify();
+    }
+
+    fn active_media_items(&self) -> Vec<PathBuf> {
+        match &self.media_list {
+            Some(list) => list.clone(),
+            None => super::nav::visual_siblings(&self.path),
+        }
+    }
+
+    fn toggle_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gallery_mode {
+            self.gallery_mode = false;
+            self.reload_viewer(true, window, cx);
+            return;
+        }
+        let items = self.active_media_items();
+        if items.is_empty() {
+            return;
+        }
+        self.viewer.cleanup();
+        self.viewer = Box::new(Opening);
+        self._loading = None;
+        self.busy = false;
+        self.gallery_tile_px = super::viewers::gallery::default_tile_px(items.len());
+        self.gallery_mode = true;
+        self.overlay_titlebar = false;
+        self.drag_by_body = false;
+        self.more_open = false;
+        self.title = format!("Thư viện ảnh & video ({} mục)", items.len()).into();
+        window.set_window_title(&self.title);
+        cx.notify();
+    }
+
+    /// Steps directly to the next or previous image/video without re-entrantly borrowing `LookWindow`.
+    pub(crate) fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gallery_mode {
+            return;
+        }
+        if let Some(list) = &self.media_list {
+            if let Some(next) = super::nav::step_in_list(list, &self.path, forward) {
+                super::trace::start();
+                self.set_path(next, window, cx);
+            }
+            return;
+        }
+        if super::LookManager::is_standalone(cx) {
+            if let Some(next) = super::nav::step_in_folder(&self.path, forward) {
+                super::trace::start();
+                self.set_path(next, window, cx);
+            }
+            return;
+        }
+        crate::look::app::step_from_app(forward, Some(self.path.clone()));
+    }
+
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.gallery_mode = false;
         self.path = path;
         self.reload_viewer(true, window, cx);
     }
@@ -496,9 +598,35 @@ impl LookWindow {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let run_tip: SharedString = if self.is_executable() { t!("Çalıştır").into() } else { t!("Aç").into() };
         let overlay = self.overlay_titlebar;
+        let is_media = self.gallery_mode || self.media_list.is_some() || super::nav::is_visual(&self.path);
         let buttons = h_flex()
             .gap_0p5()
             .items_center()
+            .when(is_media && !self.gallery_mode, |d| {
+                d.child(
+                    self.button("look-prev", L::ArrowLeft, "Trước (←)".into(), false, p)
+                        .on_click(cx.listener(|v, _, window, cx| v.step(false, window, cx))),
+                )
+                .child(
+                    self.button("look-next", L::ArrowRight, "Tiếp (→)".into(), false, p)
+                        .on_click(cx.listener(|v, _, window, cx| v.step(true, window, cx))),
+                )
+            })
+            .when(is_media, |d| {
+                d.child(
+                    self.button("look-gallery", L::LayoutGrid, "Xem nhiều ảnh & video (G)".into(), self.gallery_mode, p)
+                        .on_click(cx.listener(|v, _, window, cx| v.toggle_gallery(window, cx))),
+                )
+            })
+            .when(is_media && !self.gallery_mode && super::nav::is_image(&self.path), |d| {
+                d.child(
+                    self.button("look-strip", L::Columns2, "Thanh thu nhỏ (F)".into(), self.filmstrip, p)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.filmstrip = !v.filmstrip;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(self.button("look-pin", if self.pinned { L::PinOff } else { L::Pin }, t!("Sabitle").into(), self.pinned, p).on_click(
                 cx.listener(|_, _, _, cx| {
                     cx.defer(super::LookManager::pin_current);
@@ -617,7 +745,86 @@ impl LookWindow {
 
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::for_window(window);
+        if self.gallery_mode {
+            let items = self.active_media_items();
+            let current = self.path.clone();
+            let filter = self.gallery_filter;
+            let tile_px = self.gallery_tile_px;
+            let viewport_w = f32::from(window.viewport_size().width);
+            let images = self.images.clone();
+            let weak_open = cx.entity().downgrade();
+            let weak_filter = cx.entity().downgrade();
+            let weak_zoom = cx.entity().downgrade();
+            let weak_exit = cx.entity().downgrade();
+            return super::viewers::gallery::render_gallery(
+                &items,
+                &current,
+                filter,
+                tile_px,
+                viewport_w,
+                &images,
+                &p,
+                window,
+                cx,
+                move |path, pin, window, cx| {
+                    if pin {
+                        cx.defer(move |cx| super::LookManager::show(path, super::ShowOpts { topmost: false, pin: true }, cx));
+                    } else {
+                        let _ = weak_open.update(cx, |v, cx| {
+                            v.gallery_mode = false;
+                            v.set_path(path, window, cx);
+                        });
+                    }
+                },
+                move |next_filter, cx| {
+                    let _ = weak_filter.update(cx, |v, cx| {
+                        v.gallery_filter = next_filter;
+                        cx.notify();
+                    });
+                },
+                move |bigger, cx| {
+                    let _ = weak_zoom.update(cx, |v, cx| {
+                        v.gallery_tile_px = super::viewers::gallery::step_tile_px(v.gallery_tile_px, bigger);
+                        cx.notify();
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak_exit.update(cx, |v, cx| v.toggle_gallery(window, cx));
+                },
+            );
+        }
         let inner = self.viewer.render(window, cx);
+        let strip: Option<AnyElement> = if self.filmstrip && super::nav::is_image(&self.path) {
+            let items = self.active_media_items();
+            if items.len() >= 2 {
+                let current = self.path.clone();
+                let images = self.images.clone();
+                let weak_pick = cx.entity().downgrade();
+                let weak_gal = cx.entity().downgrade();
+                Some(super::viewers::gallery::render_filmstrip(
+                    &items,
+                    &current,
+                    &images,
+                    &p,
+                    window,
+                    cx,
+                    move |path, window, cx| {
+                        let _ = weak_pick.update(cx, |v, cx| {
+                            super::trace::start();
+                            v.set_path(path, window, cx);
+                        });
+                    },
+                    move |window, cx| {
+                        let _ = weak_gal.update(cx, |v, cx| v.toggle_gallery(window, cx));
+                    },
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         v_flex()
             .id("look-content")
             .size_full()
@@ -634,7 +841,8 @@ impl LookWindow {
                     }
                 }
             }))
-            .child(inner)
+            .child(div().flex_1().min_h_0().size_full().child(inner))
+            .children(strip)
             .into_any_element()
     }
 }
@@ -675,6 +883,14 @@ impl Render for LookWindow {
             .when(!overlay, |d| d.bg(p.window_bg))
             .when_some(cx.global::<LookSettings>().look_backdrop_color, |d, c| d.bg(rgb(c)))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| v.pointer_moved(ev.position, window, cx)))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|v, _, window, cx| v.step(false, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|v, _, window, cx| v.step(true, window, cx)),
+            )
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
                 let k = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
@@ -685,21 +901,52 @@ impl Render for LookWindow {
                     return;
                 }
                 match k {
-                    "escape" | "space" => window.remove_window(),
+                    "escape" => {
+                        if !v.gallery_mode && v.media_list.is_some() {
+                            v.toggle_gallery(window, cx);
+                        } else {
+                            window.remove_window();
+                        }
+                    }
+                    "backspace" => {
+                        if !v.gallery_mode {
+                            if v.viewer.on_key(k, m, window, cx) {
+                                cx.notify();
+                            } else if v.media_list.is_some() {
+                                v.toggle_gallery(window, cx);
+                            } else {
+                                v.step(false, window, cx);
+                            }
+                        }
+                    }
+                    "space" => window.remove_window(),
+                    "g" => v.toggle_gallery(window, cx),
+                    "f" => {
+                        v.filmstrip = !v.filmstrip;
+                        cx.notify();
+                    }
                     "enter" => {
-                        v.open_file();
-                        window.remove_window();
+                        if !v.gallery_mode {
+                            v.open_file();
+                            window.remove_window();
+                        }
                     }
                     "f11" => window.toggle_fullscreen(),
-                    "f5" => v.reload(window, cx),
+                    "f5" => {
+                        if !v.gallery_mode {
+                            v.reload(window, cx);
+                        }
+                    }
                     // The previous and the next item of the list the preview was opened from (issue 42: "the left and right arrow keys
                     // do not work for navigating to the previous or next image"). Up and down too, as in the list itself. A viewer
                     // that uses a key of these itself (text scrolls with up and down) has it first.
                     "left" | "right" | "up" | "down" => {
-                        if v.viewer.on_key(k, m, window, cx) {
-                            cx.notify();
-                        } else {
-                            crate::look::app::step(matches!(k, "right" | "down"), cx);
+                        if !v.gallery_mode {
+                            if v.viewer.on_key(k, m, window, cx) {
+                                cx.notify();
+                            } else {
+                                v.step(matches!(k, "right" | "down"), window, cx);
+                            }
                         }
                     }
                     _ => {}

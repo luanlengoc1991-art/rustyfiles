@@ -1327,6 +1327,16 @@ impl FolderView {
         }
     }
 
+    /// Goes back in history if available; otherwise steps up to the parent folder so Back
+    /// works even when a folder was opened directly (e.g. from Win+E, Desktop, or restored session).
+    pub fn back_or_up(&mut self, cx: &mut Context<Self>) {
+        if self.history.can_back() {
+            self.back(cx);
+        } else if self.location().parent().is_some() {
+            self.up(cx);
+        }
+    }
+
     /// Keeps where the list stands in the folder it shows now, for a Back or an Up that returns to it (`scroll_memory`).
     fn remember_scroll(&mut self) {
         const KEPT: usize = 64;
@@ -5883,20 +5893,70 @@ impl FolderView {
             }
         } else {
             let mut in_archive = Vec::new();
-            for i in sel {
+            let mut visual_media = Vec::new();
+            let mut other_files = Vec::new();
+            // Keep selected items in their visible display order.
+            let ordered: Vec<u32> = self.visible.iter().copied().filter(|i| sel.contains(i)).collect();
+            for i in ordered {
                 if !self.entries[i as usize].is_dir() {
                     if let Some(p) = self.path_of(i) {
                         if crate::nav_touch::may_hold_archive(&p) && !p.exists() && crate::archive_view::split(&p).is_some() {
                             // extracted together, one Status Center entry
                             in_archive.push(p);
+                        } else if crate::look::nav::is_visual(&p) {
+                            visual_media.push(p);
                         } else {
-                            open_in_background(p, cx);
+                            other_files.push(p);
                         }
                     }
                 }
             }
+            if visual_media.len() >= 2 && cx.global::<crate::settings::Settings>().directlook_enabled {
+                crate::look::ipc::send(crate::look::ipc::Msg::ShowMany(visual_media), true);
+            } else {
+                other_files.extend(visual_media);
+            }
+            for p in other_files {
+                open_in_background(p, cx);
+            }
             crate::archive_view::open_items(cx, in_archive);
         }
+    }
+
+    /// Opens selected images/videos (if >= 2 selected) or all visual media in the current folder
+    /// inside DirectLook's Multi-Media Gallery Grid.
+    pub fn open_media_gallery(&self, cx: &App) {
+        let mut selected_media: Vec<PathBuf> = self
+            .visible
+            .iter()
+            .copied()
+            .filter(|i| self.selected.contains(i) && !self.entries[*i as usize].is_dir())
+            .filter_map(|i| self.path_of(i))
+            .filter(|p| crate::look::nav::is_visual(p))
+            .collect();
+        if selected_media.len() < 2 {
+            selected_media = self
+                .visible
+                .iter()
+                .copied()
+                .filter(|i| !self.entries[*i as usize].is_dir())
+                .filter_map(|i| self.path_of(i))
+                .filter(|p| crate::look::nav::is_visual(p))
+                .collect();
+        }
+        if !selected_media.is_empty() {
+            if selected_media.len() == 1 {
+                crate::look::ipc::send(crate::look::ipc::Msg::Show(selected_media.remove(0), crate::look::ShowOpts::default()), true);
+            } else {
+                crate::look::ipc::send(crate::look::ipc::Msg::ShowMany(selected_media), true);
+            }
+        } else if let Some(dir) = self.current_dir() {
+            let list = crate::look::nav::visual_in_dir(&dir);
+            if !list.is_empty() {
+                crate::look::ipc::send(crate::look::ipc::Msg::ShowMany(list), true);
+            }
+        }
+        let _ = cx;
     }
 
     // ---------- rendering ----------
@@ -8457,7 +8517,7 @@ impl Render for FolderView {
             .size_full()
             .on_action(cx.listener(|this, _: &BackspaceBack, window, cx| {
                 if this.focus.is_focused(window) {
-                    this.back(cx);
+                    this.back_or_up(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_cursor(this.row_step(), false, cx)))
@@ -8623,14 +8683,6 @@ impl Render for FolderView {
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.on_key_up(ev, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.begin_autoscroll(ev.position, window, cx)))
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _: &MouseDownEvent, _, cx| this.back(cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _: &MouseDownEvent, _, cx| this.forward(cx)),
-            )
             .relative()
             .child(content)
             .when_some(self.autoscroll.as_ref().map(|a| a.anchor), |d, anchor| d.child(autoscroll_layer(anchor, &p, cx)))

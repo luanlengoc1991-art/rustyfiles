@@ -2522,6 +2522,44 @@ impl Workspace {
         }
     }
 
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_address {
+            self.editing_address = false;
+            self.clear_suggestions();
+        }
+        if self.search_mode {
+            self.search_mode = false;
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.with_tab(cx, |v, cx| v.back_or_up(cx));
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_address {
+            self.editing_address = false;
+            self.clear_suggestions();
+        }
+        self.with_tab(cx, |v, cx| v.forward(cx));
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_address {
+            self.editing_address = false;
+            self.clear_suggestions();
+        }
+        if self.search_mode {
+            self.search_mode = false;
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.with_tab(cx, |v, cx| v.up(cx));
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
     fn with_tab(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut FolderView, &mut Context<FolderView>)) {
         self.active_tab().clone().update(cx, f);
     }
@@ -3863,10 +3901,10 @@ impl Workspace {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let tab = self.active_tab().read(cx);
-        let can_back = tab.history.can_back();
-        let can_fwd = tab.history.can_forward();
         let loc = tab.location().clone();
         let can_up = loc.parent().is_some();
+        let can_back = tab.history.can_back() || can_up;
+        let can_fwd = tab.history.can_forward();
         // The Omnibar shows the search box only while it is being typed in; afterwards the path
         // comes back and a small chip keeps the active query visible (and clearable).
         let searching = self.search_mode;
@@ -4006,15 +4044,15 @@ impl Workspace {
                 div()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                    .child(self.nav_button("back", L::ArrowLeft, can_back, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.back(cx)))),
+                    .child(self.nav_button("back", L::ArrowLeft, can_back, p, cx, |this, w, cx| this.go_back(w, cx))),
             )
             .child(
                 div()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
-                    .child(self.nav_button("fwd", L::ArrowRight, can_fwd, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.forward(cx)))),
+                    .child(self.nav_button("fwd", L::ArrowRight, can_fwd, p, cx, |this, w, cx| this.go_forward(w, cx))),
             )
-            .child(self.nav_button("up", L::ArrowUp, can_up, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
+            .child(self.nav_button("up", L::ArrowUp, can_up, p, cx, |this, w, cx| this.go_up(w, cx)))
             .child(self.nav_button("refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .child(omnibar)
             .child(crate::status_center::render_button(&self.ops, p, cx))
@@ -4407,6 +4445,31 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .when(in_folder, |d| {
+                d.child(
+                    h_flex()
+                        .id("cb-media-gallery")
+                        .h(px(theme::command_button_px()))
+                        .px_2()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .text_xs()
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        .tooltip(|w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Xem nhiều ảnh & video cùng lúc trong DirectLook (Lưới)").build(w, cx)
+                        })
+                        .child(Icon::new(L::LayoutGrid).size(px(15.)).text_color(p.accent))
+                        .child("Ảnh & Video")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_tab().read(cx).open_media_gallery(cx);
+                        })),
+                )
+            })
             .children(moved_right)
             .when(has_groups, |d| {
                 let tip = if all_folded { t!("Tüm grupları genişlet") } else { t!("Tüm grupları daralt") };
@@ -7096,8 +7159,21 @@ impl Render for Workspace {
 
         v_flex()
             .id("workspace")
-            // (and on any click in the window: issue 80)
-            .capture_any_mouse_down(|_, _, _| rf_win::dnd::sweep_drag_images())
+            // (and on any click in the window: issue 80; mouse Back/Forward work everywhere in the window)
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                rf_win::dnd::sweep_drag_images();
+                match ev.button {
+                    MouseButton::Navigate(NavigationDirection::Back) => {
+                        this.go_back(window, cx);
+                        cx.stop_propagation();
+                    }
+                    MouseButton::Navigate(NavigationDirection::Forward) => {
+                        this.go_forward(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             // a tab let go of outside the window goes into the window under the pointer, or into a new one (issue 305; the capture
             // phase's listeners run only for a pointer over the element, this one for a pointer outside it)
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| this.tab_released_outside(ev, window, cx)))
@@ -7111,7 +7187,7 @@ impl Render for Workspace {
                     rf_win::glass::pointer_over(this.glass_hwnd);
                 }
             }))
-            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.with_tab(cx, |v, cx| v.back(cx))))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             // Windows' own dialogs (credentials, reconnect at sign-in); the drive list notices the new / removed drive by itself.
             // On a thread of their own, as every other Windows dialog here (`settings_view::pick_into`): run here, inside the
             // action, the dialog's modal loop handed our windows their messages while the app was borrowed, and the app closed
@@ -7126,8 +7202,8 @@ impl Render for Workspace {
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
             }))
-            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.with_tab(cx, |v, cx| v.forward(cx))))
-            .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))
+            .on_action(cx.listener(|this, _: &GoUp, window, cx| this.go_up(window, cx)))
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.navigate(Location::Home, window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.with_tab(cx, |v, cx| v.toggle_hidden(cx))))

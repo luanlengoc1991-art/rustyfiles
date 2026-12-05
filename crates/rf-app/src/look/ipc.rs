@@ -23,6 +23,8 @@ const TO_APP_PREFIX: &str = "\u{1}directlook:";
 pub enum Msg {
     /// Göster (komut satırı `--look`).
     Show(PathBuf, ShowOpts),
+    /// Open multiple images/videos together in Multi-Media Gallery / Compare mode.
+    ShowMany(Vec<PathBuf>),
     /// Açıksa kapat, değilse göster (rustyfiles'ta Boşluk).
     Toggle(PathBuf),
     /// Seçim değişti: açıksa bu dosyaya geç, değilse bir şey yapma.
@@ -42,6 +44,10 @@ impl Msg {
         let opts = |o: &ShowOpts| [(o.topmost, "top"), (o.pin, "pin")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect::<Vec<_>>().join(",");
         match self {
             Msg::Show(p, o) => format!("{PREFIX}show|{}|{}", opts(o), p.display()),
+            Msg::ShowMany(paths) => {
+                let joined = paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\t");
+                format!("{PREFIX}many|{joined}")
+            }
             Msg::Toggle(p) => format!("{PREFIX}toggle|{}", p.display()),
             Msg::Follow(p) => format!("{PREFIX}follow|{}", p.display()),
             Msg::Close => format!("{PREFIX}close"),
@@ -70,6 +76,13 @@ impl Msg {
                     }
                 }
                 Msg::Show(PathBuf::from(path), o)
+            }
+            "many" => {
+                let paths: Vec<PathBuf> = arg.split('\t').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+                if paths.is_empty() {
+                    return None;
+                }
+                Msg::ShowMany(paths)
             }
             "toggle" => Msg::Toggle(PathBuf::from(arg)),
             "follow" => Msg::Follow(PathBuf::from(arg)),
@@ -160,6 +173,7 @@ mod tests {
         let p = PathBuf::from(r"C:\a b\ş|x.mp4");
         for m in [
             Msg::Show(p.clone(), ShowOpts { topmost: true, pin: false }),
+            Msg::ShowMany(vec![p.clone(), PathBuf::from(r"C:\a b\clip.mp4")]),
             Msg::Toggle(p.clone()),
             Msg::Follow(p.clone()),
             Msg::Close,

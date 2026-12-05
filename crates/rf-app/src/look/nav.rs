@@ -1,8 +1,7 @@
-//! Sibling folder navigation and neighbor discovery for DirectLook.
+//! Sibling folder navigation, mixed image+video discovery, and neighbor lookup for DirectLook.
 //!
-//! When DirectLook opens a file standalone (e.g. double-click on an image or video, or from
-//! outside `rustyfiles`), arrow keys step naturally through sibling files of the same media
-//! group in the parent folder. The same neighbor lookup feeds the background image prefetcher.
+//! Images and videos are grouped together under `MediaGroup::Visual` so folders containing both
+//! photos and videos can be browsed seamlessly with arrow keys, filmstrip, and Gallery Grid mode.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -19,8 +18,7 @@ const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "opus", "m4a", 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaGroup {
-    Image,
-    Video,
+    Visual,
     Audio,
 }
 
@@ -28,15 +26,27 @@ fn ext_lower(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+pub fn is_image(path: &Path) -> bool {
+    let ext = ext_lower(path);
+    !ext.is_empty() && (IMAGE_EXTENSIONS.contains(&ext.as_str()) || rf_win::design::is_design_ext(&ext))
+}
+
+pub fn is_video(path: &Path) -> bool {
+    let ext = ext_lower(path);
+    !ext.is_empty() && VIDEO_EXTENSIONS.contains(&ext.as_str())
+}
+
+pub fn is_visual(path: &Path) -> bool {
+    is_image(path) || is_video(path)
+}
+
 pub fn group_of(path: &Path) -> Option<MediaGroup> {
     let ext = ext_lower(path);
     if ext.is_empty() {
         return None;
     }
-    if IMAGE_EXTENSIONS.contains(&ext.as_str()) || rf_win::design::is_design_ext(&ext) {
-        Some(MediaGroup::Image)
-    } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-        Some(MediaGroup::Video)
+    if IMAGE_EXTENSIONS.contains(&ext.as_str()) || rf_win::design::is_design_ext(&ext) || VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(MediaGroup::Visual)
     } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaGroup::Audio)
     } else {
@@ -104,12 +114,44 @@ fn sibling_list(dir: &Path, group: Option<MediaGroup>) -> Vec<PathBuf> {
 
 fn find_index(files: &[PathBuf], current: &Path) -> Option<usize> {
     let target = file_name_lower(current);
-    files.iter().position(|p| file_name_lower(p) == target)
+    files.iter().position(|p| same_path(p, current) || file_name_lower(p) == target)
 }
 
 /// Clears the cached sibling folder listing (e.g. when the DirectLook window closes).
 pub fn clear_cache() {
     *DIR_CACHE.lock() = None;
+}
+
+/// Returns all visual media files (images and videos) in `dir`, naturally sorted.
+pub fn visual_in_dir(dir: &Path) -> Vec<PathBuf> {
+    sibling_list(dir, Some(MediaGroup::Visual))
+}
+
+/// Returns all visual media siblings (images + videos) in `current`'s parent folder.
+pub fn visual_siblings(current: &Path) -> Vec<PathBuf> {
+    let Some(dir) = current.parent() else {
+        return Vec::new();
+    };
+    visual_in_dir(dir)
+}
+
+/// Steps within an explicit slice of paths (used for multi-selection galleries).
+pub fn step_in_list(files: &[PathBuf], current: &Path, forward: bool) -> Option<PathBuf> {
+    if files.len() < 2 {
+        return None;
+    }
+    let idx = find_index(files, current).unwrap_or(0);
+    let next = if forward { (idx + 1) % files.len() } else { (idx + files.len() - 1) % files.len() };
+    Some(files[next].clone())
+}
+
+/// Returns `(1-based index, total)` of `current` within `files`.
+pub fn position_in_list(files: &[PathBuf], current: &Path) -> Option<(usize, usize)> {
+    if files.is_empty() {
+        return None;
+    }
+    let idx = find_index(files, current)?;
+    Some((idx + 1, files.len()))
 }
 
 /// Returns the next (`forward == true`) or previous (`forward == false`) sibling file in `current`'s parent folder,
@@ -118,37 +160,39 @@ pub fn step_in_folder(current: &Path, forward: bool) -> Option<PathBuf> {
     let dir = current.parent()?;
     let group = group_of(current);
     let files = sibling_list(dir, group);
-    if files.len() < 2 {
-        return None;
-    }
-    let idx = find_index(&files, current)?;
-    let next = if forward { (idx + 1) % files.len() } else { (idx + files.len() - 1) % files.len() };
-    Some(files[next].clone())
+    step_in_list(&files, current, forward)
 }
 
-/// Returns up to two immediate neighbor image paths (`[next, prev]`) for background prefetching.
+/// Returns up to two nearest neighbor image paths (`[next_img, prev_img]`) for background prefetching.
 pub fn neighbor_images(current: &Path) -> Vec<PathBuf> {
-    if group_of(current) != Some(MediaGroup::Image) {
+    if !is_visual(current) {
         return Vec::new();
     }
     let Some(dir) = current.parent() else {
         return Vec::new();
     };
-    let files = sibling_list(dir, Some(MediaGroup::Image));
+    let files = sibling_list(dir, Some(MediaGroup::Visual));
     if files.len() < 2 {
         return Vec::new();
     }
     let Some(idx) = find_index(&files, current) else {
         return Vec::new();
     };
-    let next_idx = (idx + 1) % files.len();
-    let prev_idx = (idx + files.len() - 1) % files.len();
+    let n = files.len();
     let mut out = Vec::with_capacity(2);
-    if next_idx != idx {
-        out.push(files[next_idx].clone());
+    for step in 1..n {
+        let cand = &files[(idx + step) % n];
+        if is_image(cand) {
+            out.push(cand.clone());
+            break;
+        }
     }
-    if prev_idx != idx && prev_idx != next_idx {
-        out.push(files[prev_idx].clone());
+    for step in 1..n {
+        let cand = &files[(idx + n - step) % n];
+        if is_image(cand) && !out.iter().any(|p| same_path(p, cand)) {
+            out.push(cand.clone());
+            break;
+        }
     }
     out
 }
@@ -167,37 +211,22 @@ mod tests {
     }
 
     #[test]
-    fn steps_naturally_and_wraps_images_only() {
-        let dir = temp_dir("images");
-        for name in ["img1.jpg", "img2.png", "img10.webp", "clip.mp4", "notes.txt", "desktop.ini"] {
+    fn steps_naturally_across_mixed_images_and_videos() {
+        let dir = temp_dir("visual");
+        for name in ["m1.jpg", "m2.mp4", "m10.webp", "notes.txt", "desktop.ini"] {
             fs::write(dir.join(name), b"x").unwrap();
         }
         clear_cache();
-        let a = dir.join("img1.jpg");
-        let b = dir.join("img2.png");
-        let c = dir.join("img10.webp");
+        let a = dir.join("m1.jpg");
+        let b = dir.join("m2.mp4");
+        let c = dir.join("m10.webp");
         assert_eq!(step_in_folder(&a, true), Some(b.clone()));
         assert_eq!(step_in_folder(&b, true), Some(c.clone()));
         assert_eq!(step_in_folder(&c, true), Some(a.clone()));
         assert_eq!(step_in_folder(&a, false), Some(c.clone()));
+        assert_eq!(visual_siblings(&a), vec![a.clone(), b.clone(), c.clone()]);
         assert_eq!(neighbor_images(&b), vec![c.clone(), a.clone()]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn steps_videos_independently_of_images() {
-        let dir = temp_dir("videos");
-        for name in ["a.jpg", "v1.mp4", "v2.mkv", "v10.webm", "z.png"] {
-            fs::write(dir.join(name), b"x").unwrap();
-        }
-        clear_cache();
-        let v1 = dir.join("v1.mp4");
-        let v2 = dir.join("v2.mkv");
-        let v10 = dir.join("v10.webm");
-        assert_eq!(step_in_folder(&v1, true), Some(v2.clone()));
-        assert_eq!(step_in_folder(&v2, true), Some(v10.clone()));
-        assert_eq!(step_in_folder(&v10, true), Some(v1.clone()));
-        assert!(neighbor_images(&v1).is_empty());
+        assert_eq!(position_in_list(&[a.clone(), b.clone(), c.clone()], &b), Some((2, 3)));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -121,6 +121,7 @@ impl LookManager {
         if opts.pin {
             Self::pin_current(cx);
         } else if Self::with_active(cx, |v, w, cx| {
+            v.clear_gallery_mode();
             v.set_path(path.clone(), w, cx);
             if standalone {
                 w.activate_window();
@@ -133,21 +134,64 @@ impl LookManager {
             }
             return;
         }
-        Self::open(path, opts, cx);
+        Self::open(path, opts, None, cx);
         if opts.pin {
             Self::pin_current(cx);
         }
     }
 
-    fn open(path: PathBuf, opts: ShowOpts, cx: &mut App) {
+    /// Opens multiple images and/or videos together in DirectLook's Multi-Media Gallery / Compare mode.
+    pub fn show_many(paths: Vec<PathBuf>, cx: &mut App) {
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| PathBuf::from(p.to_string_lossy().replace('/', "\\")))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            Self::show(paths.into_iter().next().unwrap(), ShowOpts::default(), cx);
+            return;
+        }
+        trace::start();
+        let first = paths[0].clone();
+        if Self::with_active(cx, |v, w, cx| {
+            v.open_gallery_list(paths.clone(), w, cx);
+            w.activate_window();
+        })
+        .is_some()
+        {
+            return;
+        }
+        Self::open(first, ShowOpts::default(), Some(paths), cx);
+    }
+
+    fn open(path: PathBuf, opts: ShowOpts, gallery: Option<Vec<PathBuf>>, cx: &mut App) {
         let s = cx.global::<LookSettings>().clone();
         let work = rect(rf_win::look::win::work_area_at_cursor());
+        let images = Self::images(cx);
+        let in_gallery = gallery.is_some();
         // a file in a slow place (a network drive) opens off the UI thread, in the window
-        let slow = rf_win::drives::slow_to_read(&path);
-        let (viewer, prepared): (Box<dyn viewer::Viewer>, _) =
-            if slow { (Box::new(window::Opening), window::Opening::prepared(&path)) } else { window::prepare_viewer(&path, cx) };
+        let slow = !in_gallery && rf_win::drives::slow_to_read(&path);
+        let (viewer, prepared): (Box<dyn viewer::Viewer>, _) = if in_gallery {
+            let n = gallery.as_ref().map_or(0, Vec::len);
+            let mut p = viewer::Prepared::new((1280.0, 820.0), format!("Thư viện ảnh & video ({n} mục)"));
+            p.fit_ratio = 0.88;
+            p.drag_by_body = false;
+            (Box::new(window::Opening), p)
+        } else if slow {
+            (Box::new(window::Opening), window::Opening::prepared(&path))
+        } else {
+            window::prepare_viewer(&path, cx)
+        };
         let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
-        let r = geometry::first_rect(size, work);
+        let mut r = geometry::first_rect(size, work);
+        if opts.pin {
+            let n = Self::global(cx).pinned.len();
+            let step = ((n % 6) as f32) * 34.0;
+            r.x = (r.x + step).min((work.x + work.w - r.w).max(work.x));
+            r.y = (r.y + step).min((work.y + work.h - r.h).max(work.y));
+        }
         let topmost = opts.topmost || s.look_topmost;
         // imlecin monitörü: GPUI koordinatları o monitörün ölçeğiyle çevirsin (çok monitörlü, farklı DPI)
         let display_id = cx
@@ -173,7 +217,7 @@ impl LookManager {
             if topmost {
                 rf_win::look::win::set_topmost(hwnd, true);
             }
-            cx.new(|cx| LookWindow::new(path, topmost, viewer, prepared, window, cx))
+            cx.new(|cx| LookWindow::new(path, topmost, viewer, prepared, images, gallery, window, cx))
         }) {
             Ok(h) => {
                 Self::global(cx).active = Some(h);

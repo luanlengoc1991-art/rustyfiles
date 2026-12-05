@@ -9,7 +9,7 @@ use super::ipc::{Msg, ToApp, app_name};
 use super::{LookManager, ShowOpts};
 
 /// Açılış argümanları: `--msg <ileti>` (rustyfiles), `--look <yol> [top,pin]` (komut satırı),
-/// `--background` (Windows'la başlama, ön ısıtma).
+/// `--gallery <yol1> <yol2>…` (multi-media grid), `--background` (Windows'la başlama, ön ısıtma).
 pub fn parse_args(args: &[&str]) -> Msg {
     match args.first().copied() {
         Some("--msg") => args.get(1).and_then(|m| Msg::decode(m)).unwrap_or(Msg::Wake),
@@ -17,8 +17,18 @@ pub fn parse_args(args: &[&str]) -> Msg {
             Some((p, o)) => Msg::Show(p, o),
             None => Msg::Wake,
         },
-        // yalnız bir yol: göster
-        Some(p) if !p.starts_with("--") => Msg::Show(p.into(), ShowOpts::default()),
+        Some("--gallery") => {
+            let paths: Vec<std::path::PathBuf> = args.iter().skip(1).filter(|s| !s.is_empty()).map(Into::into).collect();
+            if paths.is_empty() { Msg::Wake } else { Msg::ShowMany(paths) }
+        }
+        // Multiple bare file paths open together in Multi-Media Gallery mode; one bare path opens single view.
+        Some(p) if !p.starts_with("--") => {
+            if args.len() > 1 && args.iter().all(|a| !a.starts_with("--")) {
+                Msg::ShowMany(args.iter().map(Into::into).collect())
+            } else {
+                Msg::Show(p.into(), ShowOpts::default())
+            }
+        }
         _ => Msg::Wake,
     }
 }
@@ -33,17 +43,10 @@ fn tray_labels() -> rf_win::tray::Labels {
     }
 }
 
-/// An arrow key: when opened standalone (double-click / CLI), steps directly through sibling media files
-/// in the same folder; when opened via Space from rustyfiles, asks rustyfiles to move its selection
-/// (falling back to sibling folder stepping if rustyfiles is not running).
-pub(crate) fn step(forward: bool, cx: &mut App) {
-    let current = LookManager::current_path(cx);
-    if LookManager::is_standalone(cx) {
-        if let Some(next) = current.as_deref().and_then(|p| super::nav::step_in_folder(p, forward)) {
-            LookManager::switch(next, cx);
-        }
-        return;
-    }
+/// Asks rustyfiles to step its selection when DirectLook was opened via Space from rustyfiles;
+/// falls back to sibling folder stepping over the local channel if rustyfiles is not running.
+/// Never calls back into `LookManager::with_active` synchronously (avoids GPUI re-entrant borrow).
+pub(crate) fn step_from_app(forward: bool, current: Option<std::path::PathBuf>) {
     std::thread::spawn(move || {
         let sent = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Step(forward).encode());
         if !sent {
@@ -144,6 +147,10 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Show(p, o) => {
             LookManager::set_standalone(true, cx);
             LookManager::show(p, o, cx);
+        }
+        Msg::ShowMany(paths) => {
+            LookManager::set_standalone(true, cx);
+            LookManager::show_many(paths, cx);
         }
         Msg::Toggle(p) => {
             if LookManager::is_visible(cx) {
@@ -314,5 +321,13 @@ mod tests {
         assert_eq!(parse_args(&["--msg", &m.encode()]), m);
         assert_eq!(parse_args(&["--look", r"C:\x.mp4", "top"]), Msg::Show(PathBuf::from(r"C:\x.mp4"), ShowOpts { topmost: true, pin: false }));
         assert_eq!(parse_args(&[r"C:\y.png"]), Msg::Show(PathBuf::from(r"C:\y.png"), ShowOpts::default()));
+        assert_eq!(
+            parse_args(&["--gallery", r"C:\a.jpg", r"C:\b.mp4"]),
+            Msg::ShowMany(vec![PathBuf::from(r"C:\a.jpg"), PathBuf::from(r"C:\b.mp4")])
+        );
+        assert_eq!(
+            parse_args(&[r"C:\a.jpg", r"C:\b.mp4"]),
+            Msg::ShowMany(vec![PathBuf::from(r"C:\a.jpg"), PathBuf::from(r"C:\b.mp4")])
+        );
     }
 }

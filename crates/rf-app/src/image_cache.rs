@@ -174,14 +174,18 @@ impl<T: Hash> HashPart for T {
 }
 
 pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
-    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data.clone())?;
+    to_render_image_owned(Bgra { width: b.width, height: b.height, data: b.data.clone() })
+}
+
+pub(crate) fn to_render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 impl ImageCache {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = mpsc::unbounded::<Response>();
-        let workers = std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2);
+        let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(4, 8)).unwrap_or(4);
         let pool = ThumbPool::new(workers, move |r| {
             let _ = tx.unbounded_send(r);
         });
@@ -206,10 +210,14 @@ impl ImageCache {
                             if !matches!(c.map.get(&r.key), Some(Slot::Pending)) {
                                 continue;
                             }
-                            let slot = match r.image.as_deref().and_then(to_render_image) {
+                            let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
+                            let rendered = r.image.and_then(|arc| match Arc::try_unwrap(arc) {
+                                Ok(owned) => to_render_image_owned(owned),
+                                Err(shared) => to_render_image(&shared),
+                            });
+                            let slot = match rendered {
                                 Some(img) => {
                                     if let Some(u) = c.thumb_use.get_mut(&r.key) {
-                                        let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
                                         c.thumb_cost = c.thumb_cost - cost(u.1) + cost(bytes);
                                         u.1 = bytes;
                                         c.thumb_ready += 1;
@@ -676,6 +684,24 @@ impl ImageCache {
         let key = key_of(&[&"shell-state", &parsing, &px, &state]);
         let path = std::path::PathBuf::from(parsing);
         let r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+        self.evict_over_budget();
+        self.release_evicted(cx);
+        r
+    }
+
+    /// Thumbnail by file path (used by DirectLook's multi-media gallery and filmstrip).
+    pub fn media_thumb(&mut self, path: &Path, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = key_of(&[&"media-thumb", &path, &size]);
+        let p = path.to_path_buf();
+        let r = self.lookup(
+            key,
+            || {
+                let mut req = Request::new(key, p, size, Kind::Thumbnail);
+                req.fit = Some(size);
+                req
+            },
+            true,
+        );
         self.evict_over_budget();
         self.release_evicted(cx);
         r
