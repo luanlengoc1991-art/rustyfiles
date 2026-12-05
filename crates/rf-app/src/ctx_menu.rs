@@ -445,7 +445,13 @@ impl FolderView {
         }
         v.push(Item::Separator);
         if mp.copy_path {
-            v.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx)));
+            // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
+            // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
+            v.push(
+                Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx)))
+                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx))
+                    .side(L::Quote, t!("Tırnak içinde kopyala (Ctrl+Alt+C)"), false, act(me, |v, _, cx| v.copy_path_with(true, cx))),
+            );
         }
         // The commands seldom needed come with Shift held (Shift+right click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).

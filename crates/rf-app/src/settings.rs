@@ -838,6 +838,9 @@ pub struct Settings {
     /// case ("firefox.exe") to the folder. Set and cleared with the pin button of the dialog itself; listed in Settings › Advanced.
     /// A user on Discord, 2026-11-21: "per program default ... Say I use firefox ... open default storage location where i set it".
     pub dialog_folders: std::collections::BTreeMap<String, String>,
+    /// The folder each app's Open / Save window was last finished in (its program name in lower case to the folder): the next one
+    /// starts there unless the app names a folder itself or one is pinned (`dialog_folders`). See `picker::start_folders`.
+    pub dialog_last_folders: std::collections::BTreeMap<String, String>,
     /// Programs (lower-case names, "myapp.exe") whose Open / Save windows stay Windows' own (issue 371). Added with the dialog's
     /// own button, removed in Settings › Advanced; mirrored to the file the dialog DLL reads (`rf_dialog::proto::windows_apps_path`).
     pub dialog_windows_apps: Vec<String>,
@@ -1459,6 +1462,7 @@ impl Default for Settings {
             show_extensions: true,
             keybindings: Default::default(),
             dialog_folders: Default::default(),
+            dialog_last_folders: Default::default(),
             dialog_windows_apps: Vec::new(),
             window: None,
             window_display: None,

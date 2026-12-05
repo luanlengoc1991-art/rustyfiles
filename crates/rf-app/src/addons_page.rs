@@ -116,21 +116,49 @@ fn install(info: AddonInfo, cx: &mut App) {
     .detach();
 }
 
+/// Removes an add-on: its running program is ended first, off the interface thread.
+///
+/// WHY (discussions 825 and 827: "clicking the Remove button did nothing ... I had to manually open Task Manager, locate the process,
+/// and end the task before I could remove it"). HyperDownload keeps running in the background after a download, and a browser keeps
+/// its host started from the same folder while the extension is on; Windows does not delete a program that is running, so the folder
+/// stayed and the button only showed an error under the card. The add-on is asked to end (HyperDownload's own shutdown call, which
+/// saves its list), and whatever still runs from its folder a moment later is ended.
 fn remove(id: String, cx: &mut App) {
-    if id == crate::hyperdownload::ID {
-        crate::hyperdownload::unregister_host();
-    }
-    let got = addons::remove(&id);
-    let st = state(cx);
-    match got {
-        Ok(()) => {
-            st.errors.remove(&id);
+    let task = cx.background_spawn({
+        let id = id.clone();
+        async move {
+            if id == crate::hyperdownload::ID {
+                crate::hyperdownload::unregister_host();
+                if let Some(rpc) = crate::hyperdownload::running() {
+                    let _ = rpc.call("aria2.shutdown", vec![]);
+                }
+            }
+            if let Some(dir) = addons::dir_of(&id) {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < until && !rf_win::folder_procs::running_in(&dir).is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                rf_win::folder_procs::end_in(&dir, std::time::Duration::from_secs(3));
+            }
+            addons::remove(&id)
         }
-        Err(e) => {
-            st.errors.insert(id, format!("{}: {e}", t!("Kaldırılamadı (program açık olabilir)")));
-        }
-    }
-    cx.refresh_windows();
+    });
+    cx.spawn(async move |cx| {
+        let got = task.await;
+        let _ = cx.update(|cx| {
+            let st = state(cx);
+            match got {
+                Ok(()) => {
+                    st.errors.remove(&id);
+                }
+                Err(e) => {
+                    st.errors.insert(id, format!("{}: {e}", t!("Kaldırılamadı (program açık olabilir)")));
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 fn open_url(url: String) {
@@ -155,7 +183,9 @@ fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
             .children(custom.then(|| {
                 button("hd-downloads-reset", p, t!("Varsayılan"), |_, cx| {
                     crate::settings::update(cx, |s| s.hd_downloads.clear());
-                    crate::hyperdownload::register_host_with(cx.global::<crate::settings::Settings>());
+                    // (off this thread: the registration waits a moment for the add-on's own)
+                    let now = cx.global::<crate::settings::Settings>().clone();
+                    cx.background_spawn(async move { crate::hyperdownload::register_host_with(&now) }).detach();
                 })
             }))
             .child(button("hd-downloads", p, t!("Değiştir…"), |_, cx| {
@@ -168,7 +198,8 @@ fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
                     if let Ok(Some(path)) = rx.await {
                         let _ = cx.update(|cx| {
                             crate::settings::update(cx, |s| s.hd_downloads = path.to_string_lossy().into_owned());
-                            crate::hyperdownload::register_host_with(cx.global::<crate::settings::Settings>());
+                            let now = cx.global::<crate::settings::Settings>().clone();
+                            cx.background_spawn(async move { crate::hyperdownload::register_host_with(&now) }).detach();
                         });
                     }
                 })

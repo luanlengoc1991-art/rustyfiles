@@ -328,6 +328,7 @@ mod com {
                     (None, st.file_name.clone())
                 }
             };
+            let folder_from_app = st.folder.is_some() || file_dir.is_some();
             let folder = st
                 .folder
                 .clone()
@@ -348,6 +349,7 @@ mod com {
                 owner: owner.0 as isize,
                 app: exe_name(),
                 folder_label: String::new(),
+                folder_from_app: Some(folder_from_app),
             }
         }
     }

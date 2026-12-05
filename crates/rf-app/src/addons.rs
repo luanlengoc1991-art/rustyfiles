@@ -75,7 +75,7 @@ pub fn root() -> Option<PathBuf> {
     crate::settings::local_data_dir().map(|d| d.join("addons"))
 }
 
-fn dir_of(id: &str) -> Option<PathBuf> {
+pub(crate) fn dir_of(id: &str) -> Option<PathBuf> {
     // (an id from the list becomes a folder name: only plain names)
     (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| root().map(|r| r.join(id))).flatten()
 }

@@ -334,6 +334,9 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-enter", OpenInNewWindow, f),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        // as in browsers (discussion 916: "CTRL+PAGE_UP ... CTRL+PAGE_DOWN ... exactly like the behavior we can see on browser tabs")
+        KeyBinding::new("ctrl-pagedown", NextTab, None),
+        KeyBinding::new("ctrl-pageup", PrevTab, None),
         KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
         KeyBinding::new("ctrl-1", SelectTab1, None),
         KeyBinding::new("ctrl-2", SelectTab2, None),
