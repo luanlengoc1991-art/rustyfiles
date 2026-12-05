@@ -101,6 +101,10 @@ impl RdVideo {
         self.w().set_looping(l);
     }
 
+    pub fn set_zoom(&self, zoom: f32, pan: (f32, f32)) {
+        self.w().set_zoom(zoom, pan);
+    }
+
     /// Follows the viewer window: `rect` as in [`RdVideo::open`].
     pub fn reposition(&self, rect: [i32; 4]) {
         self.w().set_rect(rect[0], rect[1], (rect[2] - rect[0]).max(1) as u32, (rect[3] - rect[1]).max(1) as u32);

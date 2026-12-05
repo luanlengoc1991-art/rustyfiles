@@ -4,17 +4,33 @@ pub const MIN: f32 = 0.1;
 pub const MAX: f32 = 3.0;
 const FACTOR: f32 = 1.1;
 
+pub const MIN_FAST: f32 = 0.08;
+pub const MAX_FAST: f32 = 10.0;
+const FACTOR_FAST: f32 = 1.35;
+const FACTOR_TURBO: f32 = 1.65;
+
 /// Tekerlek: bir çentik %10 (kesirli çentikler orantılı); sığdırma ve %100 arada kalırsa ona
 /// yapışır; sınırlar içinde kalır.
 pub fn step(zoom: f32, fit: f32, notches: f32) -> f32 {
+    step_with(zoom, fit, notches, FACTOR, MIN, MAX)
+}
+
+/// Fast zoom for DirectLook media viewing: 35% per notch (65% with Shift/turbo), up to 1000%,
+/// snapping cleanly to fit and 100% when crossed.
+pub fn step_fast(zoom: f32, fit: f32, notches: f32, turbo: bool) -> f32 {
+    let factor = if turbo { FACTOR_TURBO } else { FACTOR_FAST };
+    step_with(zoom, fit, notches, factor, MIN_FAST, MAX_FAST)
+}
+
+fn step_with(zoom: f32, fit: f32, notches: f32, factor: f32, min_z: f32, max_z: f32) -> f32 {
     let up = notches > 0.0;
-    let next = zoom * FACTOR.powf(notches);
+    let next = zoom * factor.powf(notches);
     let (lo, hi) = if up { (zoom, next) } else { (next, zoom) };
     // yukarı: önce küçük olan yakalanır; aşağı: önce büyük olan
     let mut snaps = [fit, 1.0];
     snaps.sort_by(|a, b| if up { a.total_cmp(b) } else { b.total_cmp(a) });
     let target = snaps.into_iter().find(|s| *s > lo + 1e-6 && *s < hi - 1e-6).unwrap_or(next);
-    target.clamp(MIN.min(fit), MAX)
+    target.clamp(min_z.min(fit), max_z)
 }
 
 /// Sığdırma: resim alana sığar, küçük resim büyütülmez.
@@ -85,5 +101,13 @@ mod tests {
         assert_eq!(clamp_offset((5.0, 5.0), (200.0, 100.0), (800.0, 600.0)), (300.0, 250.0));
         // büyük resim kenardan içeri kaçamaz
         assert_eq!(clamp_offset((50.0, -5000.0), (1600.0, 1200.0), (800.0, 600.0)), (0.0, -600.0));
+    }
+
+    #[test]
+    fn fast_zoom_steps_35_and_65_percent_up_to_1000() {
+        assert!((step_fast(1.0, 0.5, 1.0, false) - 1.35).abs() < 1e-5);
+        assert!((step_fast(1.0, 0.5, 1.0, true) - 1.65).abs() < 1e-5);
+        assert_eq!(step_fast(8.5, 0.5, 1.0, false), MAX_FAST);
+        assert_eq!(step_fast(0.85, 0.5, 1.0, false), 1.0);
     }
 }

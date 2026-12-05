@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::assets::IconName as L;
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use parking_lot::Mutex;
@@ -114,6 +115,35 @@ impl Viewer for ImageViewer {
             }),
         ]
     }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, window: &mut Window, cx: &mut App) -> bool {
+        let Some(v) = self.view.clone() else { return false };
+        if mods.alt || mods.platform {
+            return false;
+        }
+        v.update(cx, |iv, cx| match key {
+            "+" | "=" | "add" => {
+                iv.zoom_by(if mods.shift { 1.5 } else { 1.15 }, mods.shift, window, cx);
+                true
+            }
+            "-" | "subtract" => {
+                iv.zoom_by(if mods.shift { -1.5 } else { -1.15 }, mods.shift, window, cx);
+                true
+            }
+            "0" => {
+                iv.zoom_to(None, window, cx);
+                true
+            }
+            "1" => {
+                iv.zoom_to(Some(1.0), window, cx);
+                true
+            }
+            "2" => {
+                iv.zoom_to(Some(2.0), window, cx);
+                true
+            }
+            _ => false,
+        })
+    }
     fn cleanup(&mut self) {
         if let Some(active) = self.active.take() {
             active.set(false);
@@ -198,6 +228,7 @@ pub struct ImageView {
     zoom: Option<f32>,
     offset: (f32, f32),
     drag: Option<((f32, f32), (f32, f32))>,
+    area: Rc<Cell<Option<Bounds<Pixels>>>>,
     label_until: Option<Instant>,
     label_task: Option<Task<()>>,
     inverted: bool,
@@ -417,6 +448,7 @@ impl ImageView {
             zoom: None,
             offset: (0.0, 0.0),
             drag: None,
+            area: Default::default(),
             label_until: None,
             label_task: None,
             inverted: false,
@@ -456,6 +488,7 @@ impl ImageView {
             zoom: None,
             offset: (0.0, 0.0),
             drag: None,
+            area: Default::default(),
             label_until: None,
             label_task: None,
             inverted: false,
@@ -750,6 +783,43 @@ impl ImageView {
         }));
     }
 
+    fn bounds_in(&self, window: &Window) -> (f32, f32, f32, f32) {
+        match self.area.get() {
+            Some(b) if f32::from(b.size.width) > 1.0 && f32::from(b.size.height) > 1.0 => {
+                (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height))
+            }
+            _ => {
+                let s = window.viewport_size();
+                (0.0, 0.0, f32::from(s.width), f32::from(s.height))
+            }
+        }
+    }
+
+    fn zoom_at(&mut self, notches: f32, turbo: bool, cursor: (f32, f32), area: (f32, f32), cx: &mut Context<Self>) {
+        let Some((z, fit, _)) = self.layout(area) else { return };
+        let nz = zoom::step_fast(z, fit, notches, turbo);
+        self.offset = zoom::zoom_offset(self.offset, cursor, z, nz);
+        self.zoom = if (nz - fit).abs() < 1e-6 { None } else { Some(nz) };
+        self.show_label(cx);
+        cx.notify();
+    }
+
+    fn zoom_by(&mut self, notches: f32, turbo: bool, window: &Window, cx: &mut Context<Self>) {
+        let (_, _, aw, ah) = self.bounds_in(window);
+        self.zoom_at(notches, turbo, (aw / 2.0, ah / 2.0), (aw, ah), cx);
+    }
+
+    fn zoom_to(&mut self, target: Option<f32>, window: &Window, cx: &mut Context<Self>) {
+        let (_, _, aw, ah) = self.bounds_in(window);
+        let area = (aw, ah);
+        let Some((z, fit, _)) = self.layout(area) else { return };
+        let nz = target.map_or(fit, |t| t.clamp(zoom::MIN_FAST.min(fit), zoom::MAX_FAST));
+        self.offset = zoom::zoom_offset(self.offset, (aw / 2.0, ah / 2.0), z, nz);
+        self.zoom = target.filter(|_| (nz - fit).abs() >= 1e-6).map(|_| nz);
+        self.show_label(cx);
+        cx.notify();
+    }
+
     /// Şu anki ölçek, sığdırma ölçeği ve gösterilen boyut.
     fn layout(&self, area: (f32, f32)) -> Option<(f32, f32, (f32, f32))> {
         let dims = self.dims?;
@@ -759,16 +829,12 @@ impl ImageView {
     }
 }
 
-fn area_of(window: &Window) -> (f32, f32) {
-    let s = window.viewport_size();
-    (f32::from(s.width), f32::from(s.height))
-}
-
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let light = cx.global::<LookSettings>().look_image_theme == LookImageTheme::Light;
         let (bg, fg) = if light { (rgb(0xf3f3f3), rgb(0x1a1a1a)) } else { (rgb(0x1c1c1c), rgb(0xf0f0f0)) };
-        let area = area_of(window);
+        let (_, _, aw, ah) = self.bounds_in(window);
+        let area = (aw, ah);
         let layout = self.layout(area);
         if let Some((_, _, shown)) = layout {
             self.offset = zoom::clamp_offset(self.offset, shown, area);
@@ -776,6 +842,12 @@ impl Render for ImageView {
         let (ox, oy) = self.offset;
         let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone());
         let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| format!("{:.0}%", z * 100.0));
+        let zoom_badge = match (self.zoom, layout) {
+            (None, Some((z, ..))) => format!("Fit ({:.0}%)", z * 100.0),
+            (Some(z), _) => format!("{:.0}%", z * 100.0),
+            _ => "Fit".to_string(),
+        };
+        let area_cell = self.area.clone();
 
         let mut root = div()
             .id("look-image")
@@ -783,6 +855,19 @@ impl Render for ImageView {
             .size_full()
             .overflow_hidden()
             .bg(bg)
+            .child(
+                canvas(
+                    move |b, window, _| {
+                        if area_cell.get() != Some(b) {
+                            area_cell.set(Some(b));
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
                 // çentik: Windows'ta 3 satır (yumuşak kaydırma bunu parçalara bölerek gönderir);
                 // dokunmatik yüzeyin piksel kaydırmasında ~100 piksel
@@ -793,20 +878,26 @@ impl Render for ImageView {
                 if dy == 0.0 {
                     return;
                 }
-                let area = area_of(window);
-                let Some((z, fit, _)) = v.layout(area) else { return };
-                let nz = zoom::step(z, fit, dy);
-                let cursor = (f32::from(ev.position.x), f32::from(ev.position.y));
-                v.offset = zoom::zoom_offset(v.offset, cursor, z, nz);
-                v.zoom = if (nz - fit).abs() < 1e-6 { None } else { Some(nz) };
-                v.show_label(cx);
-                cx.notify();
+                let (bx, by, aw, ah) = v.bounds_in(window);
+                let cursor = (f32::from(ev.position.x) - bx, f32::from(ev.position.y) - by);
+                v.zoom_at(dy, ev.modifiers.shift, cursor, (aw, ah), cx);
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
                 if ev.click_count == 2 {
-                    v.zoom = None;
-                    v.show_label(cx);
-                    cx.notify();
+                    let (bx, by, aw, ah) = v.bounds_in(window);
+                    let area = (aw, ah);
+                    if let Some((z, fit, _)) = v.layout(area) {
+                        if v.zoom.is_none() || (z - fit).abs() < 0.02 {
+                            let target = (fit * 2.2).max(1.0).min(zoom::MAX_FAST);
+                            let cursor = (f32::from(ev.position.x) - bx, f32::from(ev.position.y) - by);
+                            v.offset = zoom::zoom_offset(v.offset, cursor, z, target);
+                            v.zoom = Some(target);
+                        } else {
+                            v.zoom = None;
+                        }
+                        v.show_label(cx);
+                        cx.notify();
+                    }
                     return;
                 }
                 v.drag = Some(((f32::from(ev.position.x), f32::from(ev.position.y)), v.offset));
@@ -855,6 +946,67 @@ impl Render for ImageView {
                     div().px_4().py_2().rounded(px(8.)).bg(hsla(0., 0., 0., 0.6)).text_color(white()).text_lg().child(l),
                 ),
             );
+        }
+        if layout.is_some() {
+            let zoom_pill = h_flex()
+                .id("img-zoom-bar")
+                .absolute()
+                .right(px(12.))
+                .bottom(px(12.))
+                .gap_0p5()
+                .p_0p5()
+                .items_center()
+                .rounded(px(8.))
+                .bg(hsla(0., 0., 0., 0.64))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.14))
+                .text_color(white())
+                .text_xs()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("img-zoom-out")
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                        .child(Icon::new(L::Minus).size(px(13.)))
+                        .on_click(cx.listener(|v, _, window, cx| v.zoom_by(-1.15, false, window, cx))),
+                )
+                .child(
+                    div()
+                        .id("img-zoom-fit")
+                        .px_2()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                        .child(zoom_badge)
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            let target = if v.zoom.is_some() { None } else { Some(1.0) };
+                            v.zoom_to(target, window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("img-zoom-in")
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                        .child(Icon::new(L::Plus).size(px(13.)))
+                        .on_click(cx.listener(|v, _, window, cx| v.zoom_by(1.15, false, window, cx))),
+                );
+            root = root.child(zoom_pill);
         }
         if self.show_exif && !self.exif.is_empty() {
             root = root.child(

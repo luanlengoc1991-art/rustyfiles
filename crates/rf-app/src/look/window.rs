@@ -1,6 +1,7 @@
 //! Hızlı Bakış penceresi: dinamik başlık çubuğu (görsel içerikte içeriğin üstünde durur, fare
 //! durunca gizlenir), eylem düğmeleri, tam ekran, sabitleme.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -83,10 +84,15 @@ pub struct LookWindow {
     /// True when showing the Multi-Media Gallery Grid (all images & videos together).
     gallery_mode: bool,
     gallery_filter: super::viewers::gallery::GalleryFilter,
+    orientation_filter: super::viewers::gallery::OrientationFilter,
+    gallery_aspect: super::viewers::gallery::CardAspect,
     gallery_tile_px: f32,
+    /// Cached `(width, height)` by lowercased path for instant Portrait / Landscape filtering.
+    media_dims: HashMap<String, (u32, u32)>,
+    probe_started: HashSet<String>,
     /// Optional explicit selection list (opened from multi-selection in rustyfiles); `None` = whole parent folder.
     media_list: Option<Vec<PathBuf>>,
-    /// Compact bottom thumbnail filmstrip in Single Image view.
+    /// Compact bottom thumbnail filmstrip in Single Image & Video view.
     filmstrip: bool,
 }
 
@@ -189,7 +195,7 @@ impl LookWindow {
         // Who changed the size? Right after our own resize it is us (the window may settle on a
         // size a pixel or a frame off the one asked for); any other change is the user's, and
         // that size is then kept for the next files.
-        subs.push(cx.observe_window_bounds(window, |this: &mut Self, window, _| {
+        subs.push(cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             let b = window.bounds();
             let now = (f32::from(b.size.width), f32::from(b.size.height));
             let ours = this.resizing_until.is_some_and(|t| std::time::Instant::now() < t);
@@ -201,6 +207,9 @@ impl LookWindow {
             {
                 this.user_size = Some(now);
                 this.programmatic = now;
+            }
+            if this.viewer.name() == "video" {
+                cx.notify();
             }
         }));
         subs.push(cx.observe(&images, |_, _, cx| cx.notify()));
@@ -267,13 +276,20 @@ impl LookWindow {
             images,
             gallery_mode,
             gallery_filter: super::viewers::gallery::GalleryFilter::All,
+            orientation_filter: super::viewers::gallery::OrientationFilter::Any,
+            gallery_aspect: super::viewers::gallery::CardAspect::Auto,
             gallery_tile_px,
+            media_dims: HashMap::new(),
+            probe_started: HashSet::new(),
             media_list: gallery,
             filmstrip: true,
         };
         let b = window.bounds();
         v.programmatic = (f32::from(b.size.width), f32::from(b.size.height));
         v.apply(prepared, false, window, cx);
+        if v.gallery_mode {
+            v.ensure_media_dims(cx);
+        }
         v
     }
 
@@ -319,9 +335,12 @@ impl LookWindow {
     fn apply(&mut self, prepared: Prepared, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay_titlebar = prepared.overlay_titlebar;
         self.drag_by_body = prepared.drag_by_body;
+        // Visual media (images, videos, gallery) keeps ONE fixed viewing frame so stepping
+        // between portrait, landscape, photos, videos, and gallery never jumps or resizes.
+        let fixed_visual = self.gallery_mode || self.media_list.is_some() || super::nav::is_visual(&self.path);
         // a size the user chose stays exactly as it is (re-applying it would lose the few pixels
         // between the window's reported size and its frame)
-        let keep_user_size = self.user_size.is_some() && prepared.resizable;
+        let keep_user_size = (self.user_size.is_some() || fixed_visual) && prepared.resizable;
         if resize && !window.is_fullscreen() && !keep_user_size {
             let b = window.bounds();
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
@@ -397,6 +416,8 @@ impl LookWindow {
     pub(crate) fn clear_gallery_mode(&mut self) {
         self.gallery_mode = false;
         self.media_list = None;
+        self.gallery_filter = super::viewers::gallery::GalleryFilter::All;
+        self.orientation_filter = super::viewers::gallery::OrientationFilter::Any;
     }
 
     pub(crate) fn open_gallery_list(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -410,6 +431,7 @@ impl LookWindow {
         self.path = paths[0].clone();
         self.gallery_tile_px = super::viewers::gallery::default_tile_px(paths.len());
         self.gallery_filter = super::viewers::gallery::GalleryFilter::All;
+        self.orientation_filter = super::viewers::gallery::OrientationFilter::Any;
         self.media_list = Some(paths);
         self.gallery_mode = true;
         self.overlay_titlebar = false;
@@ -418,6 +440,7 @@ impl LookWindow {
         let n = self.media_list.as_ref().map_or(0, Vec::len);
         self.title = format!("Thư viện ảnh & video ({n} mục)").into();
         window.set_window_title(&self.title);
+        self.ensure_media_dims(cx);
         cx.notify();
     }
 
@@ -428,10 +451,155 @@ impl LookWindow {
         }
     }
 
+    fn has_active_filter(&self) -> bool {
+        self.gallery_filter != super::viewers::gallery::GalleryFilter::All
+            || self.orientation_filter != super::viewers::gallery::OrientationFilter::Any
+    }
+
+    fn active_filter_badge(&self) -> Option<String> {
+        use super::viewers::gallery::{GalleryFilter, OrientationFilter};
+        if !self.has_active_filter() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        match self.gallery_filter {
+            GalleryFilter::All => {}
+            GalleryFilter::Images => parts.push("Ảnh"),
+            GalleryFilter::Videos => parts.push("Video"),
+        }
+        match self.orientation_filter {
+            OrientationFilter::Any => {}
+            OrientationFilter::Landscape => parts.push("Ngang"),
+            OrientationFilter::Portrait => parts.push("Dọc"),
+        }
+        Some(parts.join(" · "))
+    }
+
+    fn filtered_media_items(&self) -> Vec<PathBuf> {
+        let all = self.active_media_items();
+        if !self.has_active_filter() {
+            return all;
+        }
+        let filtered: Vec<PathBuf> = all
+            .iter()
+            .filter(|p| super::viewers::gallery::matches_filters(p, self.gallery_filter, self.orientation_filter, &self.media_dims))
+            .cloned()
+            .collect();
+        if filtered.is_empty() { all } else { filtered }
+    }
+
+    /// Probes uncached image & video dimensions off the UI thread so Portrait / Landscape
+    /// filters and badges work quickly across large mixed folders without stalling the UI.
+    fn ensure_media_dims(&mut self, cx: &mut Context<Self>) {
+        let mut missing = Vec::new();
+        for p in self.active_media_items() {
+            let k = super::viewers::gallery::dim_key(&p);
+            if !self.media_dims.contains_key(&k) && self.probe_started.insert(k.clone()) {
+                missing.push((k, p));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let work = cx.background_spawn(async move {
+            let mut found = Vec::with_capacity(missing.len());
+            for (k, p) in missing {
+                let dims = if super::nav::is_video(&p) {
+                    super::viewers::rd_video::probe(&p)
+                        .map(|pr| (pr.width, pr.height))
+                        .or_else(|| rf_player::open(&p).ok().and_then(|m| m.info().video.as_ref().map(|v| (v.width, v.height))))
+                } else {
+                    rf_win::look::decode::dimensions(&p)
+                };
+                if let Some((w, h)) = dims.filter(|&(w, h)| w > 0 && h > 0) {
+                    found.push((k, (w, h)));
+                }
+            }
+            found
+        });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            if found.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |v, cx| {
+                for (k, d) in found {
+                    v.media_dims.insert(k, d);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Safely moves `target` to Windows Recycle Bin and keeps Gallery, Filmstrip, and Single View synced.
+    fn trash_item(&mut self, target: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let deleting_current = self.path.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy());
+        let list_before = self.filtered_media_items();
+        let next_after = if deleting_current {
+            super::nav::step_in_list(&list_before, &target, true).filter(|p| !p.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()))
+        } else {
+            None
+        };
+        if deleting_current {
+            // Release file handles (especially active video players) before recycling.
+            self.viewer.cleanup();
+            self.viewer = Box::new(Opening);
+        }
+        let del_path = target.clone();
+        let job = cx.background_spawn(async move {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rf_win::sta::run(move |_| {
+                let r = rf_win::fileops::delete(&[del_path], false).unwrap_or(false);
+                let _ = tx.send(r);
+            });
+            rx.recv().unwrap_or(false)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let ok = job.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                if !ok && target.exists() {
+                    if deleting_current {
+                        v.reload_viewer(false, window, cx);
+                    }
+                    return;
+                }
+                super::nav::clear_cache();
+                v.media_dims.remove(&super::viewers::gallery::dim_key(&target));
+                if let Some(list) = &mut v.media_list {
+                    list.retain(|p| !p.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()));
+                }
+                if deleting_current {
+                    if let Some(next) = next_after.filter(|p| p.exists()) {
+                        v.path = next;
+                        if !v.gallery_mode {
+                            v.reload_viewer(false, window, cx);
+                        }
+                    } else if let Some(first) = v.filtered_media_items().into_iter().find(|p| p.exists()) {
+                        v.path = first;
+                        if !v.gallery_mode {
+                            v.reload_viewer(false, window, cx);
+                        }
+                    } else {
+                        window.remove_window();
+                        return;
+                    }
+                }
+                if v.gallery_mode {
+                    let n = v.active_media_items().len();
+                    v.title = format!("Thư viện ảnh & video ({n} mục)").into();
+                    window.set_window_title(&v.title);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.gallery_mode {
             self.gallery_mode = false;
-            self.reload_viewer(true, window, cx);
+            self.reload_viewer(false, window, cx);
             return;
         }
         let items = self.active_media_items();
@@ -449,6 +617,7 @@ impl LookWindow {
         self.more_open = false;
         self.title = format!("Thư viện ảnh & video ({} mục)", items.len()).into();
         window.set_window_title(&self.title);
+        self.ensure_media_dims(cx);
         cx.notify();
     }
 
@@ -457,8 +626,9 @@ impl LookWindow {
         if self.gallery_mode {
             return;
         }
-        if let Some(list) = &self.media_list {
-            if let Some(next) = super::nav::step_in_list(list, &self.path, forward) {
+        if self.media_list.is_some() || self.has_active_filter() {
+            let list = self.filtered_media_items();
+            if let Some(next) = super::nav::step_in_list(&list, &self.path, forward) {
                 super::trace::start();
                 self.set_path(next, window, cx);
             }
@@ -618,9 +788,9 @@ impl LookWindow {
                         .on_click(cx.listener(|v, _, window, cx| v.toggle_gallery(window, cx))),
                 )
             })
-            .when(is_media && !self.gallery_mode && super::nav::is_image(&self.path), |d| {
+            .when(is_media && !self.gallery_mode && super::nav::is_visual(&self.path), |d| {
                 d.child(
-                    self.button("look-strip", L::Columns2, "Thanh thu nhỏ (F)".into(), self.filmstrip, p)
+                    self.button("look-strip", L::Columns2, "Thanh thu nhỏ ảnh & video (F)".into(), self.filmstrip, p)
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.filmstrip = !v.filmstrip;
                             cx.notify();
@@ -750,24 +920,20 @@ impl LookWindow {
             let items = self.active_media_items();
             let current = self.path.clone();
             let filter = self.gallery_filter;
+            let orient_filter = self.orientation_filter;
+            let aspect = self.gallery_aspect;
             let tile_px = self.gallery_tile_px;
             let viewport_w = f32::from(window.viewport_size().width);
             let images = self.images.clone();
             let weak_open = cx.entity().downgrade();
             let weak_filter = cx.entity().downgrade();
+            let weak_orient = cx.entity().downgrade();
+            let weak_aspect = cx.entity().downgrade();
             let weak_zoom = cx.entity().downgrade();
+            let weak_trash = cx.entity().downgrade();
             let weak_exit = cx.entity().downgrade();
-            return super::viewers::gallery::render_gallery(
-                &items,
-                &current,
-                filter,
-                tile_px,
-                viewport_w,
-                &images,
-                &p,
-                window,
-                cx,
-                move |path, pin, window, cx| {
+            let actions = super::viewers::gallery::GalleryActions {
+                on_open: std::rc::Rc::new(move |path, pin, window, cx| {
                     if pin {
                         cx.defer(move |cx| super::LookManager::show(path, super::ShowOpts { topmost: false, pin: true }, cx));
                     } else {
@@ -776,35 +942,70 @@ impl LookWindow {
                             v.set_path(path, window, cx);
                         });
                     }
-                },
-                move |next_filter, cx| {
+                }),
+                on_filter: std::rc::Rc::new(move |next_filter, cx| {
                     let _ = weak_filter.update(cx, |v, cx| {
                         v.gallery_filter = next_filter;
                         cx.notify();
                     });
-                },
-                move |bigger, cx| {
+                }),
+                on_orient: std::rc::Rc::new(move |next_orient, cx| {
+                    let _ = weak_orient.update(cx, |v, cx| {
+                        v.orientation_filter = next_orient;
+                        v.ensure_media_dims(cx);
+                        cx.notify();
+                    });
+                }),
+                on_aspect: std::rc::Rc::new(move |next_aspect, cx| {
+                    let _ = weak_aspect.update(cx, |v, cx| {
+                        v.gallery_aspect = next_aspect;
+                        cx.notify();
+                    });
+                }),
+                on_zoom: std::rc::Rc::new(move |bigger, cx| {
                     let _ = weak_zoom.update(cx, |v, cx| {
                         v.gallery_tile_px = super::viewers::gallery::step_tile_px(v.gallery_tile_px, bigger);
                         cx.notify();
                     });
-                },
-                move |window, cx| {
+                }),
+                on_trash: std::rc::Rc::new(move |path, window, cx| {
+                    let _ = weak_trash.update(cx, |v, cx| v.trash_item(path, window, cx));
+                }),
+                on_exit: std::rc::Rc::new(move |window, cx| {
                     let _ = weak_exit.update(cx, |v, cx| v.toggle_gallery(window, cx));
-                },
+                }),
+            };
+            return super::viewers::gallery::render_gallery(
+                &items,
+                &current,
+                filter,
+                orient_filter,
+                aspect,
+                tile_px,
+                viewport_w,
+                &mut self.media_dims,
+                &images,
+                &p,
+                window,
+                cx,
+                actions,
             );
         }
         let inner = self.viewer.render(window, cx);
-        let strip: Option<AnyElement> = if self.filmstrip && super::nav::is_image(&self.path) {
-            let items = self.active_media_items();
-            if items.len() >= 2 {
+        let strip: Option<AnyElement> = if self.filmstrip && super::nav::is_visual(&self.path) {
+            let items = self.filtered_media_items();
+            if items.len() >= 2 || self.has_active_filter() {
                 let current = self.path.clone();
+                let filter_badge = self.active_filter_badge();
                 let images = self.images.clone();
                 let weak_pick = cx.entity().downgrade();
+                let weak_step = cx.entity().downgrade();
+                let weak_clear = cx.entity().downgrade();
                 let weak_gal = cx.entity().downgrade();
                 Some(super::viewers::gallery::render_filmstrip(
                     &items,
                     &current,
+                    filter_badge,
                     &images,
                     &p,
                     window,
@@ -813,6 +1014,16 @@ impl LookWindow {
                         let _ = weak_pick.update(cx, |v, cx| {
                             super::trace::start();
                             v.set_path(path, window, cx);
+                        });
+                    },
+                    move |forward, window, cx| {
+                        let _ = weak_step.update(cx, |v, cx| v.step(forward, window, cx));
+                    },
+                    move |cx| {
+                        let _ = weak_clear.update(cx, |v, cx| {
+                            v.gallery_filter = super::viewers::gallery::GalleryFilter::All;
+                            v.orientation_filter = super::viewers::gallery::OrientationFilter::Any;
+                            cx.notify();
                         });
                     },
                     move |window, cx| {
@@ -895,8 +1106,52 @@ impl Render for LookWindow {
                 let k = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
                 if m.control || m.alt || m.shift || m.platform {
+                    if v.gallery_mode && m.control && !m.alt && !m.platform {
+                        match k {
+                            "+" | "=" | "add" => {
+                                v.gallery_tile_px = super::viewers::gallery::step_tile_px(v.gallery_tile_px, true);
+                                cx.notify();
+                                return;
+                            }
+                            "-" | "subtract" => {
+                                v.gallery_tile_px = super::viewers::gallery::step_tile_px(v.gallery_tile_px, false);
+                                cx.notify();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     if v.viewer.on_key(k, m, window, cx) {
                         cx.notify();
+                    }
+                    return;
+                }
+                if v.gallery_mode {
+                    match k {
+                        "escape" | "space" => window.remove_window(),
+                        "g" => v.toggle_gallery(window, cx),
+                        "+" | "=" | "add" => {
+                            v.gallery_tile_px = super::viewers::gallery::step_tile_px(v.gallery_tile_px, true);
+                            cx.notify();
+                        }
+                        "-" | "subtract" => {
+                            v.gallery_tile_px = super::viewers::gallery::step_tile_px(v.gallery_tile_px, false);
+                            cx.notify();
+                        }
+                        "1" => {
+                            v.gallery_filter = super::viewers::gallery::GalleryFilter::All;
+                            cx.notify();
+                        }
+                        "2" => {
+                            v.gallery_filter = super::viewers::gallery::GalleryFilter::Images;
+                            cx.notify();
+                        }
+                        "3" => {
+                            v.gallery_filter = super::viewers::gallery::GalleryFilter::Videos;
+                            cx.notify();
+                        }
+                        "f11" => window.toggle_fullscreen(),
+                        _ => {}
                     }
                     return;
                 }
@@ -917,6 +1172,12 @@ impl Render for LookWindow {
                             } else {
                                 v.step(false, window, cx);
                             }
+                        }
+                    }
+                    "delete" => {
+                        if super::nav::is_visual(&v.path) {
+                            let target = v.path.clone();
+                            v.trash_item(target, window, cx);
                         }
                     }
                     "space" => window.remove_window(),
@@ -949,7 +1210,11 @@ impl Render for LookWindow {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        }
+                    }
                 }
             }))
             .map(|d| {

@@ -131,12 +131,16 @@ pub struct WindowState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowEvent {
-    /// Left button went down on the picture.
+    /// Left button clicked on the picture (without dragging).
     Click,
     DoubleClick,
     /// The wheel turned over the picture: `120` per notch away from the user (up), negative
     /// towards.
     Wheel(i32),
+    /// Ctrl+wheel turned over the picture for zooming (`turbo` = Shift also held).
+    ZoomWheel { delta: i32, turbo: bool },
+    /// Left button dragged across the picture by `(dx, dy)` device pixels.
+    Drag(i32, i32),
     /// The pointer moved over the picture (several moves in a row are one event).
     MouseMove,
     /// The pointer left the window.
@@ -188,6 +192,25 @@ pub fn letterbox(cw: u32, ch: u32, vw: u32, vh: u32) -> (i32, i32, u32, u32) {
     (((cw - w) / 2) as i32, ((ch - h) / 2) as i32, w, h)
 }
 
+/// [`letterbox`] scaled by `zoom` (`1.0..=6.0`) and panned by normalized `pan` (`-1.0..=1.0`),
+/// clipped by the D3D11 rasterizer to the fixed back buffer `(cw, ch)`.
+pub fn letterbox_zoomed(cw: u32, ch: u32, vw: u32, vh: u32, zoom: f32, pan: (f32, f32)) -> (i32, i32, u32, u32) {
+    let base = letterbox(cw, ch, vw, vh);
+    let z = zoom.clamp(1.0, 6.0) as f64;
+    if (z - 1.0).abs() < 1e-4 {
+        return base;
+    }
+    let w = ((base.2 as f64 * z).round() as u32).clamp(1, 16384);
+    let h = ((base.3 as f64 * z).round() as u32).clamp(1, 16384);
+    let max_x = ((w as i64 - cw as i64).max(0) / 2) as f64;
+    let max_y = ((h as i64 - ch as i64).max(0) / 2) as f64;
+    let ox = (pan.0.clamp(-1.0, 1.0) as f64 * max_x).round() as i64;
+    let oy = (pan.1.clamp(-1.0, 1.0) as f64 * max_y).round() as i64;
+    let x = ((cw as i64 - w as i64) / 2 + ox) as i32;
+    let y = ((ch as i64 - h as i64) / 2 + oy) as i32;
+    (x, y, w, h)
+}
+
 /// What a `frame` is shown as, before the rotation: its size, the width scaled by the stream's
 /// pixel aspect ratio (`display` against `coded`, from [`crate::decoder::StreamInfo`]).
 pub fn shown_size(frame: (u32, u32), coded: (u32, u32), display: (u32, u32)) -> (u32, u32) {
@@ -211,6 +234,7 @@ enum Cmd {
     Mute(bool),
     Looping(bool),
     Background([f32; 4]),
+    Zoom(f32, (f32, f32)),
     Redraw,
     Capture(Sender<std::result::Result<Capture, String>>),
 }
@@ -238,6 +262,7 @@ pub struct VideoWindow {
 
 thread_local! {
     static SHARED: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) };
+    static DRAG: std::cell::RefCell<Option<(i32, i32, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -258,14 +283,54 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe {
                 let _ = TrackMouseEvent(&mut t);
             }
+            let x = (lp.0 & 0xffff) as u16 as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            if (wp.0 & 0x0001) != 0 {
+                let mut delta = None;
+                DRAG.with(|d| {
+                    if let Some((lx, ly, moved)) = d.borrow_mut().as_mut() {
+                        let (dx, dy) = (x - *lx, y - *ly);
+                        if *moved || dx.abs() + dy.abs() > 5 {
+                            *moved = true;
+                            *lx = x;
+                            *ly = y;
+                            delta = Some((dx, dy));
+                        }
+                    }
+                });
+                if let Some((dx, dy)) = delta {
+                    push(WindowEvent::Drag(dx, dy));
+                }
+            }
             push(WindowEvent::MouseMove);
         }
         WM_MOUSELEAVE => push(WindowEvent::Leave),
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => push(WindowEvent::Click),
-        WM_LBUTTONDBLCLK => push(WindowEvent::DoubleClick),
-        WM_MOUSEWHEEL => push(WindowEvent::Wheel(((wp.0 >> 16) & 0xffff) as u16 as i16 as i32)),
+        WM_LBUTTONDOWN => {
+            let x = (lp.0 & 0xffff) as u16 as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            DRAG.with(|d| *d.borrow_mut() = Some((x, y, false)));
+        }
+        WM_LBUTTONUP => {
+            let dragged = DRAG.with(|d| d.borrow_mut().take().is_some_and(|(_, _, m)| m));
+            if !dragged {
+                push(WindowEvent::Click);
+            }
+        }
+        WM_LBUTTONDBLCLK => {
+            DRAG.with(|d| *d.borrow_mut() = None);
+            push(WindowEvent::DoubleClick);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            let keys = (wp.0 & 0xffff) as u32;
+            if (keys & 0x0008) != 0 {
+                push(WindowEvent::ZoomWheel { delta, turbo: (keys & 0x0004) != 0 });
+            } else {
+                push(WindowEvent::Wheel(delta));
+            }
+        }
         WM_CLOSE => {
             push(WindowEvent::Closed);
             SHARED.with(|s| {
@@ -452,6 +517,8 @@ struct Render {
     coded: (u32, u32),
     display: (u32, u32),
     background: [f32; 4],
+    zoom: f32,
+    pan: (f32, f32),
     looping: bool,
     volume: f32,
     muted: bool,
@@ -512,6 +579,11 @@ impl Render {
                 self.background = b;
                 self.dirty = true;
             }
+            Cmd::Zoom(z, pan) => {
+                self.zoom = z.clamp(1.0, 6.0);
+                self.pan = (pan.0.clamp(-1.0, 1.0), pan.1.clamp(-1.0, 1.0));
+                self.dirty = true;
+            }
             Cmd::Redraw => self.dirty = true,
             Cmd::Capture(tx) => {
                 self.capture.push(tx);
@@ -554,7 +626,7 @@ impl Render {
         if let Some(f) = &self.shown {
             let (sw, sh) = shown_size((f.width, f.height), self.coded, self.display);
             let (vw, vh) = rotated_size(sw, sh, self.params.rotation);
-            let r = letterbox(target.width, target.height, vw, vh);
+            let r = letterbox_zoomed(target.width, target.height, vw, vh, self.zoom, self.pan);
             self.conv.convert_rect(&f.source(), &self.params, &target, r)?;
             self.drawn_serial = f.serial;
         }
@@ -771,6 +843,8 @@ impl VideoWindow {
             coded: (info.width, info.height),
             display: info.display,
             background: opts.background,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
             looping: opts.looping,
             volume: opts.volume,
             muted: opts.muted,
@@ -849,6 +923,11 @@ impl VideoWindow {
 
     pub fn set_background(&self, rgba: [f32; 4]) {
         let _ = self.cmd.send(Cmd::Background(rgba));
+    }
+
+    /// Hardware GPU zoom (`1.0..=6.0`) and normalized pan (`-1.0..=1.0`) inside the fixed window.
+    pub fn set_zoom(&self, zoom: f32, pan: (f32, f32)) {
+        let _ = self.cmd.send(Cmd::Zoom(zoom, pan));
     }
 
     /// Draws again (after the window was uncovered, say).
@@ -939,5 +1018,15 @@ mod tests {
         assert_eq!(letterbox(800, 600, 853, 360), (0, 131, 800, 338));
         // a frame of another size than the stream's first one keeps the pixel shape
         assert_eq!(shown_size((320, 180), (640, 360), (853, 360)), (427, 180));
+    }
+
+    #[test]
+    fn letterbox_zoomed_scales_and_clamps_pan_inside_fixed_frame() {
+        assert_eq!(letterbox_zoomed(1000, 600, 1080, 1920, 1.0, (0.5, -0.5)), letterbox(1000, 600, 1080, 1920));
+        // 2x zoom on exact 16:9 filling 960x540 -> 1920x1080 centered at (-480, -270), pan (1,-1) clamps to edges
+        let (x, y, w, h) = letterbox_zoomed(960, 540, 1920, 1080, 2.0, (1.0, -1.0));
+        assert_eq!((w, h), (1920, 1080));
+        assert_eq!(x, 0);
+        assert_eq!(y, -540);
     }
 }

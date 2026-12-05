@@ -48,6 +48,14 @@ fn rect(r: [f32; 4]) -> Rect {
     Rect { x: r[0], y: r[1], w: r[2], h: r[3] }
 }
 
+/// One fixed, consistent viewport size for all visual media (images, videos, and gallery):
+/// 86% of the monitor work area so portrait, landscape, video, and gallery share one steady frame.
+pub(crate) fn fixed_visual_size(work: Rect) -> (f32, f32) {
+    let w = (work.w * 0.86).round().clamp(640.0, work.w.max(640.0));
+    let h = (work.h * 0.86).round().clamp(460.0, work.h.max(460.0));
+    (w, h)
+}
+
 fn backdrop(s: &LookSettings) -> WindowBackgroundAppearance {
     // (opaque with "ClearType text" while rustyfiles' material is Solid)
     crate::theme::cleartype_material(match s.look_backdrop {
@@ -171,11 +179,12 @@ impl LookManager {
         let work = rect(rf_win::look::win::work_area_at_cursor());
         let images = Self::images(cx);
         let in_gallery = gallery.is_some();
+        let is_visual = in_gallery || nav::is_visual(&path);
         // a file in a slow place (a network drive) opens off the UI thread, in the window
         let slow = !in_gallery && rf_win::drives::slow_to_read(&path);
         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) = if in_gallery {
             let n = gallery.as_ref().map_or(0, Vec::len);
-            let mut p = viewer::Prepared::new((1280.0, 820.0), format!("Thư viện ảnh & video ({n} mục)"));
+            let mut p = viewer::Prepared::new(fixed_visual_size(work), format!("Thư viện ảnh & video ({n} mục)"));
             p.fit_ratio = 0.88;
             p.drag_by_body = false;
             (Box::new(window::Opening), p)
@@ -184,7 +193,7 @@ impl LookManager {
         } else {
             window::prepare_viewer(&path, cx)
         };
-        let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
+        let size = if is_visual { fixed_visual_size(work) } else { geometry::fit(prepared.preferred, work, prepared.fit_ratio) };
         let mut r = geometry::first_rect(size, work);
         if opts.pin {
             let n = Self::global(cx).pinned.len();

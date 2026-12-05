@@ -199,6 +199,55 @@ impl Viewer for VideoViewer {
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
+    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
+        let Some(v) = self.view.clone() else { return false };
+        if mods.alt || mods.platform {
+            return false;
+        }
+        v.update(cx, |mv, cx| match key {
+            "+" | "=" | "add" if mv.video && !mv.mf => {
+                mv.zoom_by(if mods.shift { 1.5 } else { 1.15 }, mods.shift, cx);
+                true
+            }
+            "-" | "subtract" if mv.video && !mv.mf => {
+                mv.zoom_by(if mods.shift { -1.5 } else { -1.15 }, mods.shift, cx);
+                true
+            }
+            "0" if mv.video && !mv.mf => {
+                mv.set_zoom(1.0, (0.0, 0.0), cx);
+                true
+            }
+            "2" if mv.video && !mv.mf => {
+                mv.set_zoom(2.0, mv.pan, cx);
+                true
+            }
+            "k" | "p" if !mods.control && !mods.shift => {
+                mv.toggle_play(cx);
+                true
+            }
+            "m" if !mods.control && !mods.shift => {
+                mv.toggle_mute(cx);
+                true
+            }
+            "j" if !mods.control && !mods.shift => {
+                mv.jump_by(-5.0, cx);
+                true
+            }
+            "l" if !mods.control && !mods.shift => {
+                mv.jump_by(5.0, cx);
+                true
+            }
+            "left" if mods.shift && !mods.control => {
+                mv.jump_by(-5.0, cx);
+                true
+            }
+            "right" if mods.shift && !mods.control => {
+                mv.jump_by(5.0, cx);
+                true
+            }
+            _ => false,
+        })
+    }
     fn cleanup(&mut self) {
         self.view = None;
     }
@@ -319,6 +368,10 @@ pub struct MediaView {
     seek_hold: Option<(f64, Instant)>,
     /// How long Media Foundation gets to open the file before it counts as unsupported.
     mf_wait: Duration,
+    /// Video zoom (`1.0..=6.0`, fit = 1.0) and normalized pan (`-1.0..=1.0`) inside the fixed frame.
+    zoom: f32,
+    pan: (f32, f32),
+    drag_pan: Option<((f32, f32), (f32, f32), bool)>,
     _hide: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
 }
@@ -369,6 +422,9 @@ impl MediaView {
             seek_hold: None,
             // a network drive needs longer than a local disk to hand over the file's header
             mf_wait: if rf_win::drives::slow_to_read(&path) { Duration::from_secs(20) } else { Duration::from_secs(2) },
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            drag_pan: None,
             _hide: None,
             _tasks: Vec::new(),
         };
@@ -448,6 +504,9 @@ impl MediaView {
                 if let Some(rect) = self.rd_rect {
                     rd.reposition(rect);
                 }
+                if self.zoom > 1.0 {
+                    rd.set_zoom(self.zoom, self.pan);
+                }
                 self.rd = Some(rd);
                 self.poll_rd(cx);
             }
@@ -519,6 +578,15 @@ impl MediaView {
                             rustdecoder::window::WindowEvent::Wheel(d) => {
                                 v.set_volume(v.volume + 0.04 * d as f32 / 120.0, cx);
                                 v.show_controls(cx);
+                            }
+                            rustdecoder::window::WindowEvent::ZoomWheel { delta, turbo } => {
+                                v.zoom_by(delta as f32 / 120.0, turbo, cx);
+                                v.show_controls(cx);
+                            }
+                            rustdecoder::window::WindowEvent::Drag(dx, dy) => {
+                                if v.zoom > 1.01 {
+                                    v.pan_by(dx as f32, dy as f32, cx);
+                                }
                             }
                             rustdecoder::window::WindowEvent::MouseMove => v.show_controls(cx),
                             rustdecoder::window::WindowEvent::Leave => v.arm_hide(cx),
@@ -811,6 +879,48 @@ impl MediaView {
         cx.notify();
     }
 
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        let m = self.muted;
+        if let Some(p) = &mut self.player {
+            p.set_mute(m);
+        }
+        if let Some(rd) = &self.rd {
+            rd.set_muted(m);
+        }
+        cx.notify();
+    }
+
+    fn set_zoom(&mut self, zoom: f32, pan: (f32, f32), cx: &mut Context<Self>) {
+        self.zoom = zoom.clamp(1.0, 6.0);
+        self.pan = if self.zoom <= 1.001 {
+            (0.0, 0.0)
+        } else {
+            (pan.0.clamp(-1.0, 1.0), pan.1.clamp(-1.0, 1.0))
+        };
+        if let Some(rd) = &self.rd {
+            rd.set_zoom(self.zoom, self.pan);
+        }
+        self.show_controls(cx);
+        cx.notify();
+    }
+
+    fn zoom_by(&mut self, notches: f32, turbo: bool, cx: &mut Context<Self>) {
+        let factor = if turbo { 1.65f32 } else { 1.35f32 };
+        let next = (self.zoom * factor.powf(notches)).clamp(1.0, 6.0);
+        let next = if (next - 1.0).abs() < 0.04 { 1.0 } else { next };
+        self.set_zoom(next, self.pan, cx);
+    }
+
+    fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if self.zoom <= 1.001 {
+            return;
+        }
+        let scale = 2.0 / (420.0 * (self.zoom - 1.0).max(0.25));
+        let pan = ((self.pan.0 + dx * scale).clamp(-1.0, 1.0), (self.pan.1 + dy * scale).clamp(-1.0, 1.0));
+        self.set_zoom(self.zoom, pan, cx);
+    }
+
     fn render_controls(&self, light_text: bool, cx: &mut Context<Self>) -> AnyElement {
         let (playing, pos, dur) = if self.rd_mode {
             self.rd_state.as_ref().map_or((false, 0.0, 0.0), |s| (s.playing, s.position, s.duration))
@@ -918,7 +1028,44 @@ impl MediaView {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| v.end_scrub(cx))),
             )
             .when(!self.mf, |d| {
-                d.child(btn("media-loop", L::RotateCw, self.looping).on_click(cx.listener(|v, _, _, cx| {
+                let (vw, vh) = (self.dims.0.round() as u32, self.dims.1.round() as u32);
+                let orient = if vh > vw { "Dọc" } else if vw > vh { "Ngang" } else { "Vuông" };
+                let dim_badge = format!("{vw}×{vh} · {orient}");
+                let zoom_lbl = if self.zoom <= 1.01 { "Fit".to_string() } else { format!("{:.0}%", self.zoom * 100.0) };
+                d.when(self.video && vw > 1 && vh > 1, |d| {
+                    d.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(hsla(0., 0., 1., 0.10))
+                            .text_xs()
+                            .text_color(fg.opacity(0.85))
+                            .child(dim_badge),
+                    )
+                    .child(btn("media-zout", L::Minus, false).on_click(cx.listener(|v, _, _, cx| v.zoom_by(-1.15, false, cx))))
+                    .child(
+                        div()
+                            .id("media-zfit")
+                            .px_1p5()
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if self.zoom > 1.01 { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 1., 0.08) })
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.22)))
+                            .text_xs()
+                            .child(zoom_lbl)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let target = if v.zoom > 1.01 { 1.0 } else { 2.0 };
+                                v.set_zoom(target, (0.0, 0.0), cx);
+                            })),
+                    )
+                    .child(btn("media-zin", L::Plus, false).on_click(cx.listener(|v, _, _, cx| v.zoom_by(1.15, false, cx))))
+                })
+                .child(btn("media-loop", L::RotateCw, self.looping).on_click(cx.listener(|v, _, _, cx| {
                     v.looping = !v.looping;
                     if let Some(p) = &mut v.player {
                         p.set_loop(v.looping);
@@ -930,17 +1077,7 @@ impl MediaView {
                     crate::look::config::update(cx, |s| s.look_loop = on);
                     cx.notify();
                 })))
-                .child(btn("media-mute", if self.muted { L::Minus } else { L::Music }, self.muted).on_click(cx.listener(|v, _, _, cx| {
-                    v.muted = !v.muted;
-                    let m = v.muted;
-                    if let Some(p) = &mut v.player {
-                        p.set_mute(m);
-                    }
-                    if let Some(rd) = &v.rd {
-                        rd.set_muted(m);
-                    }
-                    cx.notify();
-                })))
+                .child(btn("media-mute", if self.muted { L::VolumeX } else { L::Volume2 }, self.muted).on_click(cx.listener(|v, _, _, cx| v.toggle_mute(cx))))
                 .child(div().w(px(34.)).text_right().child(format!("{:.0}%", self.volume * 100.0)))
             })
             .into_any_element()
@@ -974,14 +1111,15 @@ impl Render for MediaView {
             }
         };
         let (vw, vh) = self.dims;
-        let s = (aw / vw).min(ah / vh);
-        let (dw, dh) = ((vw * s).floor(), (vh * s).floor());
+        let stage_h = if self.rd_mode || self.mf { (ah - 48.0).max(1.0) } else { ah.max(1.0) };
+        let s = (aw / vw).min(stage_h / vh);
+        let (dw, dh) = ((vw * s).floor().max(1.0), (vh * s).floor().max(1.0));
         let scale = window.scale_factor();
         // converted on the CPU at most at the video's own size: a larger window is filled by the
         // GPU stretching the picture (a 1080p clip full screen on 4K was scaled to 33 MB a frame)
         let k = ((vw / (dw * scale)).min(vh / (dh * scale))).min(1.0);
         self.target = (((dw * scale * k) as u32).max(2), ((dh * scale * k) as u32).max(2));
-        let controls = self.controls || self.mf;
+        let controls = self.controls || self.mf || self.rd_mode;
         if std::mem::take(&mut self.want_fullscreen) {
             window.toggle_fullscreen();
         }
@@ -989,11 +1127,25 @@ impl Render for MediaView {
             .id("look-media")
             .relative()
             .size_full()
+            .overflow_hidden()
             .bg(black())
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
                 // a drag of the timeline whose button-up never arrived
                 if v.scrub.is_some() && ev.pressed_button != Some(MouseButton::Left) {
                     v.end_scrub(cx);
+                }
+                if let Some((start, orig_pan, moved)) = v.drag_pan {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        v.drag_pan = None;
+                    } else if v.zoom > 1.01 {
+                        let (dx, dy) = (f32::from(ev.position.x) - start.0, f32::from(ev.position.y) - start.1);
+                        if moved || dx.abs() + dy.abs() > 5.0 {
+                            v.drag_pan = Some((start, orig_pan, true));
+                            let gain = 2.0 / (420.0 * (v.zoom - 1.0).max(0.25));
+                            v.pan = ((orig_pan.0 + dx * gain).clamp(-1.0, 1.0), (orig_pan.1 + dy * gain).clamp(-1.0, 1.0));
+                            cx.notify();
+                        }
+                    }
                 }
                 v.show_controls(cx);
             }))
@@ -1002,28 +1154,52 @@ impl Render for MediaView {
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 100.0,
                     ScrollDelta::Lines(l) => l.y / 3.0,
                 };
-                v.set_volume(v.volume + 0.04 * dy, cx);
-                v.show_controls(cx);
+                if dy == 0.0 {
+                    return;
+                }
+                if ev.modifiers.control && !v.mf {
+                    v.zoom_by(dy, ev.modifiers.shift, cx);
+                } else {
+                    v.set_volume(v.volume + 0.04 * dy, cx);
+                    v.show_controls(cx);
+                }
             }))
-            // A click on the picture plays / pauses at once. A double click is fullscreen: its
-            // second press takes the first one's toggle back, so playback is as it was. (The
-            // click count keeps growing while clicks come quickly: every even one is a second.)
+            // A click on the picture plays / pauses at once (unless dragging a zoomed video).
+            // A double click toggles fullscreen.
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
-                v.toggle_play(cx);
                 if ev.click_count % 2 == 0 {
+                    v.drag_pan = None;
                     window.toggle_fullscreen();
+                    return;
+                }
+                if v.zoom > 1.01 {
+                    v.drag_pan = Some(((f32::from(ev.position.x), f32::from(ev.position.y)), v.pan, false));
+                } else {
+                    v.toggle_play(cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, cx| {
+                if let Some((_, _, moved)) = v.drag_pan.take() {
+                    if !moved {
+                        v.toggle_play(cx);
+                    }
                 }
             }));
         // the video's own window (Media Foundation, rustdecoder) goes over this rectangle (screen
-        // pixels); the controls stay at the bottom
-        // (inside this view: the title bar above it stays visible and draggable; the video's
-        // window covered it when placed over the whole window)
+        // pixels); the controls stay at the bottom. For rustdecoder, cover the entire fixed stage
+        // above the controls so portrait/landscape videos and GPU zoom fill the stage seamlessly.
         let (wx, wy) = (f32::from(window.bounds().origin.x) + ox, f32::from(window.bounds().origin.y) + oy);
-        let rect = [
-            ((wx + (aw - dw) / 2.0) * scale) as i32,
-            ((wy + (ah - 48.0 - dh.min(ah - 48.0)) / 2.0) * scale) as i32,
-            ((wx + (aw + dw) / 2.0) * scale) as i32,
-            ((wy + (ah - 48.0 + dh.min(ah - 48.0)) / 2.0) * scale) as i32,
+        let rd_stage_rect = [
+            (wx * scale).round() as i32,
+            (wy * scale).round() as i32,
+            ((wx + aw) * scale).round() as i32,
+            ((wy + stage_h) * scale).round() as i32,
+        ];
+        let mf_fit_rect = [
+            ((wx + (aw - dw) / 2.0) * scale).round() as i32,
+            ((wy + (stage_h - dh) / 2.0) * scale).round() as i32,
+            ((wx + (aw + dw) / 2.0) * scale).round() as i32,
+            ((wy + (stage_h + dh) / 2.0) * scale).round() as i32,
         ];
         let area = self.area.clone();
         root = root.child(
@@ -1040,23 +1216,23 @@ impl Render for MediaView {
             .size_full(),
         );
         if self.rd_mode {
-            if self.rd_rect != Some(rect) {
-                self.rd_rect = Some(rect);
+            if self.rd_rect != Some(rd_stage_rect) {
+                self.rd_rect = Some(rd_stage_rect);
                 if let Some(rd) = &self.rd {
-                    rd.reposition(rect);
+                    rd.reposition(rd_stage_rect);
                 } else if !self.rd_opening {
                     let owner = crate::look::window::hwnd_of(window);
-                    self.rd_open(owner, rect, cx);
+                    self.rd_open(owner, rd_stage_rect, cx);
                 }
             }
         } else if self.mf {
-            if self.mf_rect != Some(rect) {
+            if self.mf_rect != Some(mf_fit_rect) {
                 let first = self.mf_rect.is_none();
-                self.mf_rect = Some(rect);
+                self.mf_rect = Some(mf_fit_rect);
                 let owner = crate::look::window::hwnd_of(window);
                 self.mf_owner = owner;
                 let path = self.path.clone();
-                let r = windows::Win32::Foundation::RECT { left: rect[0], top: rect[1], right: rect[2], bottom: rect[3] };
+                let r = windows::Win32::Foundation::RECT { left: mf_fit_rect[0], top: mf_fit_rect[1], right: mf_fit_rect[2], bottom: mf_fit_rect[3] };
                 if first {
                     rf_win::preview_host::begin_show(owner);
                 }
@@ -1069,13 +1245,19 @@ impl Render for MediaView {
                 });
             }
         } else if let Some(img) = self.image.clone() {
+            let sw = (dw * self.zoom).floor();
+            let sh = (dh * self.zoom).floor();
+            let max_x = ((sw - aw).max(0.0)) / 2.0;
+            let max_y = ((sh - ah).max(0.0)) / 2.0;
+            let left = ((aw - sw) / 2.0 + self.pan.0 * max_x).floor();
+            let top = ((ah - sh) / 2.0 + self.pan.1 * max_y).floor();
             root = root.child(
                 gpui_kit::img(img)
                     .absolute()
-                    .left(px(((aw - dw) / 2.0).floor()))
-                    .top(px(((ah - dh) / 2.0).floor()))
-                    .w(px(dw))
-                    .h(px(dh))
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(sw))
+                    .h(px(sh))
                     .object_fit(ObjectFit::Fill),
             );
         }
