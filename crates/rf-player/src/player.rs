@@ -42,6 +42,8 @@ struct Shared {
     ctl: Mutex<Ctl>,
     queue: Mutex<VecDeque<Arc<Frame>>>,
     current: Mutex<Option<Arc<Frame>>>,
+    first_frame_done: AtomicBool,
+    first_frame_err: Mutex<Option<String>>,
     stop: AtomicBool,
     duration: f64,
     frame_dur: f64,
@@ -64,6 +66,8 @@ impl Player {
             ctl: Mutex::new(Ctl { volume: 1.0, ..Default::default() }),
             queue: Mutex::new(VecDeque::new()),
             current: Mutex::new(None),
+            first_frame_done: AtomicBool::new(false),
+            first_frame_err: Mutex::new(None),
             stop: AtomicBool::new(false),
             duration: media.duration(),
             frame_dur: 1.0 / fps,
@@ -133,6 +137,11 @@ impl Player {
         }
         cur.clone()
     }
+
+    /// Returns the error if the very first video frame failed to decode (so the viewer can fall back without decoding frame 0 twice).
+    pub fn take_first_frame_error(&self) -> Option<String> {
+        lock(&self.shared.first_frame_err).take()
+    }
 }
 
 impl Drop for Player {
@@ -169,9 +178,18 @@ fn video_loop(s: &Shared, media: &Media) {
             continue;
         }
         let idx = (next / fd + 1e-6).floor();
-        let Ok(mut f) = media.frame_at((idx + 0.5) * fd) else {
-            next = (idx + 1.0) * fd;
-            continue;
+        let mut f = match media.frame_at((idx + 0.5) * fd) {
+            Ok(f) => {
+                s.first_frame_done.store(true, Ordering::Relaxed);
+                f
+            }
+            Err(e) => {
+                if !s.first_frame_done.swap(true, Ordering::Relaxed) {
+                    *lock(&s.first_frame_err) = Some(format!("{e:#}"));
+                }
+                next = (idx + 1.0) * fd;
+                continue;
+            }
         };
         if !f.pts.is_finite() || f.pts < 0.0 {
             f.pts = idx * fd;

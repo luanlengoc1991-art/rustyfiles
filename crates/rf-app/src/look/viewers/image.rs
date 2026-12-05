@@ -4,16 +4,19 @@
 //! renkleri ters çevir, koyu/açık zemin.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rf_win::look::decode::DecodedSource;
+use parking_lot::Mutex;
+use rf_win::look::decode::{Decoded, DecodedSource};
 use rf_win::thumbs::Bgra;
 
 use super::zoom;
@@ -53,12 +56,20 @@ impl Viewer for ImageViewer {
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
         let raw = rf_win::look::decode::is_raw(&f.ext);
-        let dims = if raw { None } else { rf_win::look::decode::dimensions(&f.path) };
+        let prefetched = if raw { None } else { take_prefetched(&f.path) };
+        let dims = match &prefetched {
+            Some(d) => Some((d.width, d.height)),
+            None if raw => None,
+            None => rf_win::look::decode::dimensions(&f.path),
+        };
         let path = f.path.clone();
         self.cleanup();
         let active = Rc::new(Cell::new(true));
         self.active = Some(active.clone());
-        self.view = Some(cx.new(|cx| ImageView::new(path, dims, raw, active, cx)));
+        self.view = Some(match prefetched {
+            Some(decoded) => cx.new(|cx| ImageView::from_prefetched(path, decoded, active, cx)),
+            None => cx.new(|cx| ImageView::new(path, dims, raw, active, cx)),
+        });
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
             // (a design file's picture is its preview, not the design's size)
@@ -226,11 +237,118 @@ struct Ready {
     frames: Vec<Arc<RenderImage>>,
 }
 
-fn ready(d: rf_win::look::decode::Decoded) -> Ready {
-    let has_alpha = d.frames.first().is_some_and(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
+fn ready(d: Decoded) -> Ready {
+    let has_alpha = d.has_alpha;
     let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
     Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
+}
+
+const PREFETCH_MAX_ENTRIES: usize = 4;
+const PREFETCH_MAX_BYTES: usize = 256 << 20;
+const PREFETCH_MAX_FILE_BYTES: u64 = 64 << 20;
+
+struct PrefetchedEntry {
+    key: String,
+    stamp: FileStamp,
+    bytes: usize,
+    decoded: Decoded,
+}
+
+#[derive(Default)]
+struct PrefetchCache {
+    entries: VecDeque<PrefetchedEntry>,
+    total_bytes: usize,
+}
+
+static PREFETCH: Mutex<PrefetchCache> = Mutex::new(PrefetchCache { entries: VecDeque::new(), total_bytes: 0 });
+static PREFETCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+fn decoded_bytes(d: &Decoded) -> usize {
+    d.frames.iter().map(|(b, _)| b.data.len()).sum()
+}
+
+fn cache_insert(path: &Path, stamp: FileStamp, decoded: Decoded) {
+    let bytes = decoded_bytes(&decoded);
+    if bytes == 0 || bytes > PREFETCH_MAX_BYTES {
+        return;
+    }
+    let key = path_key(path);
+    let mut cache = PREFETCH.lock();
+    if let Some(pos) = cache.entries.iter().position(|e| e.key == key) {
+        if let Some(old) = cache.entries.remove(pos) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+    cache.entries.push_back(PrefetchedEntry { key, stamp, bytes, decoded });
+    cache.total_bytes += bytes;
+    while cache.entries.len() > PREFETCH_MAX_ENTRIES || cache.total_bytes > PREFETCH_MAX_BYTES {
+        if let Some(old) = cache.entries.pop_front() {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.bytes);
+        } else {
+            break;
+        }
+    }
+}
+
+fn cache_has_fresh(path: &Path, stamp: FileStamp) -> bool {
+    let key = path_key(path);
+    PREFETCH.lock().entries.iter().any(|e| e.key == key && e.stamp == stamp)
+}
+
+fn take_prefetched(path: &Path) -> Option<Decoded> {
+    let stamp = FileStamp::read(path)?;
+    let key = path_key(path);
+    let mut cache = PREFETCH.lock();
+    let pos = cache.entries.iter().position(|e| e.key == key)?;
+    let entry = cache.entries.remove(pos)?;
+    cache.total_bytes = cache.total_bytes.saturating_sub(entry.bytes);
+    (entry.stamp == stamp).then_some(entry.decoded)
+}
+
+/// Drops any speculatively decoded neighbor images (called when DirectLook closes so idle RAM stays 0).
+pub(crate) fn clear_prefetch_cache() {
+    PREFETCH_GEN.fetch_add(1, Ordering::AcqRel);
+    let mut cache = PREFETCH.lock();
+    cache.entries.clear();
+    cache.total_bytes = 0;
+}
+
+fn schedule_prefetch(current: PathBuf, cx: &App) {
+    if rf_win::drives::slow_to_read(&current) {
+        return;
+    }
+    let ticket = PREFETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    cx.background_executor()
+        .spawn(async move {
+            let neighbors = crate::look::nav::neighbor_images(&current);
+            for path in neighbors {
+                if PREFETCH_GEN.load(Ordering::Acquire) != ticket {
+                    return;
+                }
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if rf_win::look::decode::is_raw(&ext) {
+                    continue;
+                }
+                let Some(stamp) = FileStamp::read(&path) else { continue };
+                if stamp.len > PREFETCH_MAX_FILE_BYTES || cache_has_fresh(&path, stamp) {
+                    continue;
+                }
+                if let Ok(decoded) = rf_win::look::decode::decode_full(&path, MAX_SIDE) {
+                    if PREFETCH_GEN.load(Ordering::Acquire) != ticket {
+                        return;
+                    }
+                    if FileStamp::read(&path) == Some(stamp) {
+                        cache_insert(&path, stamp, decoded);
+                    }
+                }
+            }
+        })
+        .detach();
 }
 
 fn invert_pixels(data: &mut [u8]) {
@@ -280,6 +398,49 @@ fn checker(dark: bool) -> Arc<RenderImage> {
 }
 
 impl ImageView {
+    fn from_prefetched(path: PathBuf, decoded: Decoded, active: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
+        let d = ready(decoded);
+        crate::look::trace::mark("tam resim (cache)");
+        crate::look::trace::mark("tam resim");
+        let dims = Some((d.width as f32, d.height as f32));
+        let mut v = Self {
+            path: path.clone(),
+            active,
+            dims,
+            thumb: None,
+            delays: d.delays,
+            frames: d.frames,
+            frame: 0,
+            has_alpha: d.has_alpha,
+            exif: d.exif,
+            state: State::Ready,
+            zoom: None,
+            offset: (0.0, 0.0),
+            drag: None,
+            label_until: None,
+            label_task: None,
+            inverted: false,
+            frames_inverted: false,
+            invert_task: None,
+            invert_generation: 0,
+            show_exif: false,
+            raw_detail: None,
+            pending_actions: PendingActions::default(),
+            _tasks: Vec::new(),
+        };
+        cx.on_release(|v: &mut Self, cx| {
+            for img in v.frames.drain(..).chain(v.thumb.take()) {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
+        if v.frames.len() > 1 {
+            v.animate(cx);
+        }
+        schedule_prefetch(path, cx);
+        v
+    }
+
     fn new(path: PathBuf, dims: Option<(u32, u32)>, raw: bool, active: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
         let mut v = Self {
             path: path.clone(),
@@ -401,6 +562,9 @@ impl ImageView {
                 self.state = State::Ready;
                 if self.frames.len() > 1 {
                     self.animate(cx);
+                }
+                if preview.is_none() {
+                    schedule_prefetch(self.path.clone(), cx);
                 }
             }
             Err(e) => {
@@ -776,5 +940,32 @@ mod tests {
         assert!(initial.is_some() && replacement.is_some());
         assert_ne!(initial, replacement);
         assert!(FileStamp::read(&path).is_none());
+    }
+
+    #[test]
+    fn prefetch_cache_hits_when_fresh_and_rejects_modified_files() {
+        use super::{Decoded, DecodedSource, cache_insert, clear_prefetch_cache, take_prefetched};
+        let path = std::env::temp_dir().join(format!("rf-look-prefetch-{}.png", std::process::id()));
+        fs::write(&path, b"v1").unwrap();
+        let stamp = FileStamp::read(&path).unwrap();
+        let make = |v: u8| Decoded {
+            source: DecodedSource::Image,
+            frames: vec![(Bgra { width: 2, height: 2, data: vec![v; 16] }, 0)],
+            orientation: 1,
+            exif: Vec::new(),
+            width: 2,
+            height: 2,
+            has_alpha: false,
+        };
+        clear_prefetch_cache();
+        cache_insert(&path, stamp, make(42));
+        let hit = take_prefetched(&path).expect("fresh entry hits");
+        assert_eq!(hit.frames[0].0.data[0], 42);
+        assert!(take_prefetched(&path).is_none(), "entry is moved out on hit");
+
+        cache_insert(&path, stamp, make(99));
+        fs::write(&path, b"v2-longer").unwrap();
+        assert!(take_prefetched(&path).is_none(), "modified file invalidates cached entry");
+        let _ = fs::remove_file(&path);
     }
 }

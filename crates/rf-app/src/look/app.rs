@@ -33,11 +33,26 @@ fn tray_labels() -> rf_win::tray::Labels {
     }
 }
 
-/// An arrow key: tells rustyfiles to move its selection by one (see `ToApp::Step`). Nothing happens when rustyfiles is not running
-/// or the preview was not opened from it: it then has no list to step through.
-pub(crate) fn step(forward: bool) {
+/// An arrow key: when opened standalone (double-click / CLI), steps directly through sibling media files
+/// in the same folder; when opened via Space from rustyfiles, asks rustyfiles to move its selection
+/// (falling back to sibling folder stepping if rustyfiles is not running).
+pub(crate) fn step(forward: bool, cx: &mut App) {
+    let current = LookManager::current_path(cx);
+    if LookManager::is_standalone(cx) {
+        if let Some(next) = current.as_deref().and_then(|p| super::nav::step_in_folder(p, forward)) {
+            LookManager::switch(next, cx);
+        }
+        return;
+    }
     std::thread::spawn(move || {
-        let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Step(forward).encode());
+        let sent = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Step(forward).encode());
+        if !sent {
+            if let Some(next) = current.as_deref().and_then(|p| super::nav::step_in_folder(p, forward)) {
+                if let Some(tx) = AGAIN.get() {
+                    let _ = tx.unbounded_send(Msg::Follow(next));
+                }
+            }
+        }
     });
 }
 
@@ -126,11 +141,15 @@ fn sync_tray(cx: &App) {
 
 fn handle(msg: Msg, cx: &mut App) {
     match msg {
-        Msg::Show(p, o) => LookManager::show(p, o, cx),
+        Msg::Show(p, o) => {
+            LookManager::set_standalone(true, cx);
+            LookManager::show(p, o, cx);
+        }
         Msg::Toggle(p) => {
             if LookManager::is_visible(cx) {
                 LookManager::close(cx);
             } else {
+                LookManager::set_standalone(false, cx);
                 super::system::app_source(cx);
                 super::system::show_filtered(p, ShowOpts::default(), cx);
             }
@@ -213,6 +232,8 @@ pub fn main() {
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         cx.on_window_closed(|cx, _| {
             if !LookManager::is_visible(cx) {
+                super::viewers::image::clear_prefetch_cache();
+                super::nav::clear_cache();
                 let stays = cx.global::<LookSettings>().stays_alone();
                 std::thread::spawn(move || {
                     let told = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::LookClosed.encode());

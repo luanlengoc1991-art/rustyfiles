@@ -94,31 +94,8 @@ fn video_window(width: u32, height: u32, par: (u32, u32)) -> (f32, f32) {
 /// The route a file plays by and the window it asks for.
 struct Opened(Kind, Prepared);
 
-/// Opens `path`: reads the container's index (on a network drive this is the slow part) and
-/// picks the route it plays by.
-fn open_media(path: &std::path::Path) -> Opened {
-    // a file being downloaded: its local stream, through FilmCraft (the hardware routes read files only)
-    if let Some((url, name)) = crate::look::stream::parse(path) {
-        let opened = rf_player::open_stream(&url, &name);
-        let (kind, prepared) = match opened {
-            Ok(media) => match media.info().video.clone() {
-                Some(v) => {
-                    let par = if v.par.1 > 0 { v.par.0 as f32 / v.par.1 as f32 } else { 1.0 };
-                    let mut p = Prepared::new(((v.width as f32 * par).max(160.0), (v.height as f32).max(90.0)), name);
-                    p.overlay_titlebar = true;
-                    p.drag_by_body = false;
-                    (Kind::Video(media), p)
-                }
-                None => {
-                    let mut p = Prepared::new(MUSIC_WINDOW, name);
-                    p.resizable = false;
-                    (Kind::Audio(media), p)
-                }
-            },
-            Err(e) => (Kind::Failed(format!("{e:#}")), Prepared::new((520.0, 220.0), name)),
-        };
-        return Opened(kind, prepared);
-    }
+/// Opens `path` using the non-rustdecoder routes (FilmCraft CPU or Media Foundation).
+fn open_media_fallback(path: &std::path::Path) -> Opened {
     let name = super::file_name(path);
     let opened = rf_player::open(path);
     let (kind, prepared) = match opened {
@@ -152,22 +129,44 @@ fn open_media(path: &std::path::Path) -> Opened {
         }
         Err(e) => (Kind::Failed(format!("{e:#}")), Prepared::new((520.0, 220.0), name)),
     };
-    // opt-in: rustdecoder plays MP4 / MOV with H.264 or HEVC; what it cannot open falls back to
-    // `kind` (decided when its decoder opens, see MediaView::rd_opened)
-    match kind {
-        Kind::Video(_) | Kind::Mf if rd_video::enabled() => match rd_video::probe(path) {
-            Some(p) => {
-                log::info!("look: rustdecoder route for {}: {} {}x{}", path.display(), p.codec, p.width, p.height);
-                let size = video_window(p.width, p.height, (1, 1));
-                Opened(Kind::Rd(Box::new(kind), p), Prepared::new(size, super::file_name(path)))
-            }
-            None => {
-                log::info!("look: rustdecoder does not take {}, current route", path.display());
-                Opened(kind, prepared)
-            }
-        },
-        kind => Opened(kind, prepared),
+    Opened(kind, prepared)
+}
+
+/// Opens `path`: reads the container's index (on a network drive this is the slow part) and
+/// picks the route it plays by.
+fn open_media(path: &std::path::Path) -> Opened {
+    // a file being downloaded: its local stream, through FilmCraft (the hardware routes read files only)
+    if let Some((url, name)) = crate::look::stream::parse(path) {
+        let opened = rf_player::open_stream(&url, &name);
+        let (kind, prepared) = match opened {
+            Ok(media) => match media.info().video.clone() {
+                Some(v) => {
+                    let par = if v.par.1 > 0 { v.par.0 as f32 / v.par.1 as f32 } else { 1.0 };
+                    let mut p = Prepared::new(((v.width as f32 * par).max(160.0), (v.height as f32).max(90.0)), name);
+                    p.overlay_titlebar = true;
+                    p.drag_by_body = false;
+                    (Kind::Video(media), p)
+                }
+                None => {
+                    let mut p = Prepared::new(MUSIC_WINDOW, name);
+                    p.resizable = false;
+                    (Kind::Audio(media), p)
+                }
+            },
+            Err(e) => (Kind::Failed(format!("{e:#}")), Prepared::new((520.0, 220.0), name)),
+        };
+        return Opened(kind, prepared);
     }
+    // Probe GPU rustdecoder first so supported containers are parsed once instead of twice;
+    // any stream rustdecoder cannot open lazily falls back to FilmCraft / Media Foundation.
+    if rd_video::enabled() {
+        if let Some(p) = rd_video::probe(path) {
+            log::info!("look: rustdecoder route for {}: {} {}x{}", path.display(), p.codec, p.width, p.height);
+            let size = video_window(p.width, p.height, (1, 1));
+            return Opened(Kind::Rd(None, p), Prepared::new(size, super::file_name(path)));
+        }
+    }
+    open_media_fallback(path)
 }
 
 impl Viewer for VideoViewer {
@@ -237,8 +236,8 @@ enum Kind {
     Video(rf_player::Media),
     Audio(rf_player::Media),
     Mf,
-    /// rustdecoder first; the boxed kind is the fallback.
-    Rd(Box<Kind>, rd_video::Probe),
+    /// rustdecoder first; fallback is opened lazily only if rustdecoder fails.
+    Rd(Option<Box<Kind>>, rd_video::Probe),
     Failed(String),
 }
 
@@ -404,9 +403,6 @@ impl MediaView {
                     let par = if i.par.1 > 0 { i.par.0 as f32 / i.par.1 as f32 } else { 1.0 };
                     self.dims = ((i.width as f32 * par).max(1.0), (i.height as f32).max(1.0));
                 }
-                if self.video {
-                    self.probe_first_frame(media.clone(), cx);
-                }
                 let (volume, looping) = (self.volume, self.looping);
                 let mut p = Player::new(media, sink());
                 p.set_volume(volume);
@@ -424,7 +420,7 @@ impl MediaView {
                 self.video = true;
                 self.controls = true;
                 self.dims = (probe.width.max(1) as f32, probe.height.max(1) as f32);
-                self.rd_fallback = Some(*fallback);
+                self.rd_fallback = fallback.map(|k| *k);
             }
             Kind::Failed(e) => self.failed = Some(e),
         }
@@ -448,6 +444,7 @@ impl MediaView {
         match r {
             Ok(rd) => {
                 log::info!("look: rustdecoder opened {}", self.path.display());
+                crate::look::trace::mark("rustdecoder acildi");
                 if let Some(rect) = self.rd_rect {
                     rd.reposition(rect);
                 }
@@ -458,9 +455,20 @@ impl MediaView {
                 log::info!("look: rustdecoder cannot play {}: {e}; falling back", self.path.display());
                 self.rd_mode = false;
                 self.rd_rect = None;
+                self.opened_at = Instant::now();
                 if let Some(kind) = self.rd_fallback.take() {
-                    self.opened_at = Instant::now();
                     self.start_kind(kind, cx);
+                } else {
+                    let path = self.path.clone();
+                    let job = cx.background_spawn(async move { open_media_fallback(&path).0 });
+                    self._tasks.push(cx.spawn(async move |this, cx| {
+                        let kind = job.await;
+                        let _ = this.update(cx, |v, cx| {
+                            v.opened_at = Instant::now();
+                            v.start_kind(kind, cx);
+                            cx.notify();
+                        });
+                    }));
                 }
             }
         }
@@ -469,72 +477,60 @@ impl MediaView {
 
     /// Takes the window's state and events (clicks, the wheel) into the controls.
     fn poll_rd(&mut self, cx: &mut Context<Self>) {
-        self._tasks.push(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(80)).await;
-            let alive = this.update(cx, |v, cx| {
-                let Some(rd) = v.rd.as_ref() else { return false };
-                let st = rd.state();
-                let events = rd.take_events();
-                let coarse = |s: &rustdecoder::window::WindowState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
-                if v.rd_state.as_ref().is_none_or(|o| coarse(o) != coarse(&st)) {
-                    cx.notify();
-                }
-                // the size on show (pixel aspect ratio and rotation applied) replaces what the
-                // container index said, so the popup's rectangle has the picture's shape
-                if st.video_size.0 > 0 && st.video_size.1 > 0 {
-                    let shown = (st.video_size.0 as f32, st.video_size.1 as f32);
-                    if shown != v.dims {
-                        v.dims = shown;
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_millis(8);
+            loop {
+                cx.background_executor().timer(wait).await;
+                let alive = this.update(cx, |v, cx| {
+                    let Some(rd) = v.rd.as_ref() else { return false };
+                    let st = rd.state();
+                    let events = rd.take_events();
+                    if !v.first_frame_logged && (st.picture.is_some() || st.presented > 1) {
+                        v.first_frame_logged = true;
+                        crate::look::trace::mark("ilk video karesi");
+                        wait = Duration::from_millis(80);
+                    }
+                    let coarse = |s: &rustdecoder::window::WindowState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
+                    if v.rd_state.as_ref().is_none_or(|o| coarse(o) != coarse(&st)) {
                         cx.notify();
                     }
-                }
-                v.rd_state = Some(st);
-                for e in events {
-                    match e {
-                        // the popup swallows the pointer, so what the viewer's own root does for the
-                        // other routes (click plays, double click is fullscreen, the wheel is the
-                        // volume, moving shows the controls) is done here from the popup's events
-                        rustdecoder::window::WindowEvent::Click => v.toggle_play(cx),
-                        // the second half of a double click: its first click's toggle is taken back
-                        rustdecoder::window::WindowEvent::DoubleClick => {
-                            v.toggle_play(cx);
-                            v.want_fullscreen = true;
+                    // the size on show (pixel aspect ratio and rotation applied) replaces what the
+                    // container index said, so the popup's rectangle has the picture's shape
+                    if st.video_size.0 > 0 && st.video_size.1 > 0 {
+                        let shown = (st.video_size.0 as f32, st.video_size.1 as f32);
+                        if shown != v.dims {
+                            v.dims = shown;
                             cx.notify();
                         }
-                        rustdecoder::window::WindowEvent::Wheel(d) => {
-                            v.set_volume(v.volume + 0.04 * d as f32 / 120.0, cx);
-                            v.show_controls(cx);
-                        }
-                        rustdecoder::window::WindowEvent::MouseMove => v.show_controls(cx),
-                        rustdecoder::window::WindowEvent::Leave => v.arm_hide(cx),
-                        rustdecoder::window::WindowEvent::Closed => {}
                     }
+                    v.rd_state = Some(st);
+                    for e in events {
+                        match e {
+                            // the popup swallows the pointer, so what the viewer's own root does for the
+                            // other routes (click plays, double click is fullscreen, the wheel is the
+                            // volume, moving shows the controls) is done here from the popup's events
+                            rustdecoder::window::WindowEvent::Click => v.toggle_play(cx),
+                            // the second half of a double click: its first click's toggle is taken back
+                            rustdecoder::window::WindowEvent::DoubleClick => {
+                                v.toggle_play(cx);
+                                v.want_fullscreen = true;
+                                cx.notify();
+                            }
+                            rustdecoder::window::WindowEvent::Wheel(d) => {
+                                v.set_volume(v.volume + 0.04 * d as f32 / 120.0, cx);
+                                v.show_controls(cx);
+                            }
+                            rustdecoder::window::WindowEvent::MouseMove => v.show_controls(cx),
+                            rustdecoder::window::WindowEvent::Leave => v.arm_hide(cx),
+                            rustdecoder::window::WindowEvent::Closed => {}
+                        }
+                    }
+                    true
+                });
+                if !alive.unwrap_or(false) {
+                    break;
                 }
-                true
-            });
-            if !alive.unwrap_or(false) {
-                break;
             }
-        }));
-    }
-
-    /// FilmCraft bazı biçimleri (ör. 4:2:2 HEVC) açar ama karesini çözemez: ilk kare arka planda
-    /// denenir, olmazsa Media Foundation'a (o da yoksa açıklamaya) geçilir.
-    fn probe_first_frame(&mut self, media: rf_player::Media, cx: &mut Context<Self>) {
-        let probe = cx.background_spawn(async move { media.frame_at(0.0).err().map(|e| format!("{e:#}")) });
-        self._tasks.push(cx.spawn(async move |this, cx| {
-            let Some(err) = probe.await else { return };
-            let _ = this.update(cx, |v, cx| {
-                v.player = None;
-                if rf_win::preview_host::is_playable(&v.path) {
-                    log::info!("look: rf-player cannot decode {}, Media Foundation: {err}", v.path.display());
-                    v.opened_at = Instant::now();
-                    v.start_mf(cx);
-                } else {
-                    v.failed = Some(err);
-                }
-                cx.notify();
-            });
         }));
     }
 
@@ -587,6 +583,18 @@ impl MediaView {
                 cx.background_executor().timer(wait).await;
                 let job = this.update(cx, |v, cx| {
                     let p = v.player.as_ref()?;
+                    if v.video && let Some(err) = p.take_first_frame_error() {
+                        v.player = None;
+                        if rf_win::preview_host::is_playable(&v.path) {
+                            log::info!("look: rf-player cannot decode {}, Media Foundation: {err}", v.path.display());
+                            v.opened_at = Instant::now();
+                            v.start_mf(cx);
+                        } else {
+                            v.failed = Some(err);
+                        }
+                        cx.notify();
+                        return None;
+                    }
                     let st = p.state();
                     wait = if st.playing { TICK } else { std::time::Duration::from_millis(33) };
                     let coarse = |s: &PlayerState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
@@ -1036,7 +1044,7 @@ impl Render for MediaView {
                 self.rd_rect = Some(rect);
                 if let Some(rd) = &self.rd {
                     rd.reposition(rect);
-                } else if !self.rd_opening && self.rd_fallback.is_some() {
+                } else if !self.rd_opening {
                     let owner = crate::look::window::hwnd_of(window);
                     self.rd_open(owner, rect, cx);
                 }

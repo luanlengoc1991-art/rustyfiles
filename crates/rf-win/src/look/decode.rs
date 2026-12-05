@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, anyhow};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage};
+use rayon::prelude::*;
 
 use crate::thumbs::Bgra;
 
@@ -28,6 +29,8 @@ pub struct Decoded {
     /// Asıl boyut (döndürülmüş, küçültülmemiş).
     pub width: u32,
     pub height: u32,
+    /// Whether any pixel of the first frame has alpha < 255 (computed during decode to skip a full-buffer pass).
+    pub has_alpha: bool,
 }
 
 const RAW_EXTENSIONS: &[&str] =
@@ -37,13 +40,76 @@ pub fn is_raw(ext: &str) -> bool {
     RAW_EXTENSIONS.contains(&ext)
 }
 
-fn to_bgra(img: RgbaImage) -> Bgra {
+/// Below this pixel count (~512×512), parallel work-stealing overhead exceeds the loop itself.
+const PARALLEL_PIXELS: usize = 256 * 1024;
+
+fn pixels_have_alpha(data: &[u8]) -> bool {
+    if data.len() >= PARALLEL_PIXELS * 4 {
+        data.par_chunks(16384).any(|chunk| chunk.chunks_exact(4).any(|p| p[3] < 255))
+    } else {
+        data.chunks_exact(4).any(|p| p[3] < 255)
+    }
+}
+
+fn rgba_to_bgra(img: RgbaImage) -> (Bgra, bool) {
     let (width, height) = img.dimensions();
     let mut data = img.into_raw();
-    for px in data.chunks_exact_mut(4) {
-        px.swap(0, 2);
+    let has_alpha = if data.len() >= PARALLEL_PIXELS * 4 {
+        data.par_chunks_mut(16384)
+            .map(|chunk| {
+                let mut alpha = false;
+                for px in chunk.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    alpha |= px[3] < 255;
+                }
+                alpha
+            })
+            .reduce(|| false, |a, b| a | b)
+    } else {
+        let mut alpha = false;
+        for px in data.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            alpha |= px[3] < 255;
+        }
+        alpha
+    };
+    (Bgra { width, height, data }, has_alpha)
+}
+
+fn rgb_to_bgra(img: image::RgbImage) -> Bgra {
+    let (width, height) = img.dimensions();
+    let pixels = width as usize * height as usize;
+    if pixels == 0 {
+        return Bgra { width, height, data: Vec::new() };
+    }
+    let src = img.into_raw();
+    let mut data = vec![0u8; pixels * 4];
+    if pixels >= PARALLEL_PIXELS {
+        let row_src = width as usize * 3;
+        let row_dst = width as usize * 4;
+        data.par_chunks_exact_mut(row_dst)
+            .zip(src.par_chunks_exact(row_src))
+            .for_each(|(drow, srow)| {
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(3)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            });
+    } else {
+        for (d, s) in data.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
     }
     Bgra { width, height, data }
+}
+
+fn to_bgra(img: RgbaImage) -> Bgra {
+    rgba_to_bgra(img).0
 }
 
 /// En uzun kenarı `max_side`'ı aşmayacak boyut.
@@ -56,13 +122,7 @@ fn fit(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1))
 }
 
-fn shrink(img: RgbaImage, max_side: u32) -> RgbaImage {
-    let (w, h) = img.dimensions();
-    let (nw, nh) = fit(w, h, max_side);
-    if (nw, nh) == (w, h) { img } else { image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle) }
-}
-
-fn shrink_raw_preview(img: RgbaImage, max_side: u32) -> RgbaImage {
+fn shrink_fast(img: RgbaImage, max_side: u32, use_alpha: bool) -> RgbaImage {
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
 
     let (w, h) = img.dimensions();
@@ -71,17 +131,48 @@ fn shrink_raw_preview(img: RgbaImage, max_side: u32) -> RgbaImage {
         return img;
     }
 
-    // Embedded JPEGs are opaque. Bilinear convolution uses the same kernel as image's Triangle.
+    // SIMD Bilinear convolution uses the same kernel as image's Triangle, 20-40x faster on large photos.
     if let Ok(src) = images::ImageRef::new(w, h, img.as_raw(), PixelType::U8x4) {
         let mut dst = images::Image::new(nw, nh, PixelType::U8x4);
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(use_alpha);
         if Resizer::new().resize(&src, &mut dst, &options).is_ok() {
             if let Some(resized) = RgbaImage::from_raw(nw, nh, dst.into_vec()) {
                 return resized;
             }
         }
     }
-    shrink(img, max_side)
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+}
+
+fn shrink_bgra_opaque(bgra: Bgra, max_side: u32) -> Bgra {
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
+
+    let (w, h) = (bgra.width, bgra.height);
+    let (nw, nh) = fit(w, h, max_side);
+    if (nw, nh) == (w, h) {
+        return bgra;
+    }
+    if let Ok(src) = images::ImageRef::new(w, h, &bgra.data, PixelType::U8x4) {
+        let mut dst = images::Image::new(nw, nh, PixelType::U8x4);
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+        if Resizer::new().resize(&src, &mut dst, &options).is_ok() {
+            return Bgra { width: nw, height: nh, data: dst.into_vec() };
+        }
+    }
+    if let Some(img) = RgbaImage::from_raw(w, h, bgra.data) {
+        let resized = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        let (rw, rh) = resized.dimensions();
+        return Bgra { width: rw, height: rh, data: resized.into_raw() };
+    }
+    Bgra { width: w, height: h, data: Vec::new() }
+}
+
+fn shrink(img: RgbaImage, max_side: u32) -> RgbaImage {
+    shrink_fast(img, max_side, true)
+}
+
+fn shrink_raw_preview(img: RgbaImage, max_side: u32) -> RgbaImage {
+    shrink_fast(img, max_side, false)
 }
 
 fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)>) {
@@ -161,13 +252,24 @@ fn with_image_crate_oriented(
     let format = reader.format().ok_or_else(|| anyhow!("unknown format"))?;
     if let Some(frames) = animated(bytes, format, max_side) {
         let (width, height) = (frames[0].0.width, frames[0].0.height);
-        return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
+        let has_alpha = pixels_have_alpha(&frames[0].0.data);
+        return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height, has_alpha });
     }
     let mut dec = reader.into_decoder()?;
     let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
-    Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(resize(img.into_rgba8(), max_side)), 0)], orientation, exif, width, height })
+    let (frame, has_alpha) = match img {
+        DynamicImage::ImageRgb8(rgb) => (shrink_bgra_opaque(rgb_to_bgra(rgb), max_side), false),
+        DynamicImage::ImageRgba8(rgba) => rgba_to_bgra(resize(rgba, max_side)),
+        other => {
+            let opaque = !other.color().has_alpha();
+            let resized = if opaque { shrink_fast(other.into_rgba8(), max_side, false) } else { resize(other.into_rgba8(), max_side) };
+            let (bgra, found_alpha) = rgba_to_bgra(resized);
+            (bgra, !opaque && found_alpha)
+        }
+    };
+    Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation, exif, width, height, has_alpha })
 }
 
 /// An SVG file's picture for a thumbnail, at most `size` on its long side (resvg, the reader the preview uses). `None` for a file
@@ -208,16 +310,20 @@ fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     resvg::render(&tree, tiny_skia::Transform::from_scale(s, s), &mut pix.as_mut());
     // tiny-skia önceden çarpılmış RGBA verir: düz alfaya çevir
     let mut data = pix.take();
+    let mut has_alpha = false;
     for px in data.chunks_exact_mut(4) {
         let a = px[3] as u32;
-        if a > 0 && a < 255 {
-            for c in &mut px[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+        if a < 255 {
+            has_alpha = true;
+            if a > 0 {
+                for c in &mut px[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
             }
         }
         px.swap(0, 2);
     }
-    Ok(Decoded { source: DecodedSource::Image, frames: vec![(Bgra { width: pw, height: ph, data }, 0)], orientation: 1, exif: Vec::new(), width: w.round() as u32, height: h.round() as u32 })
+    Ok(Decoded { source: DecodedSource::Image, frames: vec![(Bgra { width: pw, height: ph, data }, 0)], orientation: 1, exif: Vec::new(), width: w.round() as u32, height: h.round() as u32, has_alpha })
 }
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
@@ -246,7 +352,8 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
         let stride = nw * 4;
         let mut data = vec![0u8; (stride * nh) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut data)?;
-        Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(Bgra { width: nw, height: nh, data }, 0)], orientation: 1, exif: Vec::new(), width: fw, height: fh })
+        let has_alpha = pixels_have_alpha(&data);
+        Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(Bgra { width: nw, height: nh, data }, 0)], orientation: 1, exif: Vec::new(), width: fw, height: fh, has_alpha })
     }
 }
 
@@ -421,7 +528,8 @@ fn design(path: &Path, max_side: u32) -> Option<Decoded> {
     let (w, h) = img.dimensions();
     let (dw, dh) = design_size(w, h, max_side);
     let img = if (dw, dh) == (w, h) { img } else { image::imageops::resize(&img, dw, dh, image::imageops::FilterType::CatmullRom) };
-    Some(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(img), 0)], orientation: 1, exif: Vec::new(), width: dw, height: dh })
+    let (bgra, has_alpha) = rgba_to_bgra(img);
+    Some(Decoded { source: DecodedSource::Image, frames: vec![(bgra, 0)], orientation: 1, exif: Vec::new(), width: dw, height: dh, has_alpha })
 }
 
 /// `img` in BGRA, its long side at most `max_side` (never enlarged).
@@ -433,7 +541,8 @@ fn psd(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     let p = psd::Psd::from_bytes(bytes).map_err(|e| anyhow!("psd: {e}"))?;
     let img = RgbaImage::from_raw(p.width(), p.height(), p.rgba()).context("psd pixels")?;
     let (width, height) = img.dimensions();
-    Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(shrink(img, max_side)), 0)], orientation: 1, exif: Vec::new(), width, height })
+    let (bgra, has_alpha) = rgba_to_bgra(shrink(img, max_side));
+    Ok(Decoded { source: DecodedSource::Image, frames: vec![(bgra, 0)], orientation: 1, exif: Vec::new(), width, height, has_alpha })
 }
 
 /// Resmin (EXIF yönüne göre döndürülmüş) boyutu; yalnız başlık okunur, hızlıdır.
@@ -581,7 +690,8 @@ fn decode_full_with_orientation(
     let t = crate::thumbs::get_image(path, max_side.min(1024), kind)?;
     let (width, height) = (t.width, t.height);
     let source = if matches!(kind, crate::thumbs::Kind::ThumbnailOnly) { DecodedSource::ShellThumbnail } else { DecodedSource::ShellImage };
-    Ok(Decoded { source, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+    let has_alpha = pixels_have_alpha(&t.data);
+    Ok(Decoded { source, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height, has_alpha })
 }
 
 #[cfg(test)]
@@ -666,6 +776,7 @@ mod tests {
             exif: Vec::new(),
             width: 3,
             height: 2,
+            has_alpha: false,
         };
         let portrait = orient_raw_wic(landscape, 8, Some((20, 30))).unwrap();
         assert_eq!((portrait.width, portrait.height), (2, 3));
@@ -747,5 +858,44 @@ mod tests {
         let f = &d.frames[0].0;
         let i = ((2 * f.width + 60) * 4) as usize;
         assert_eq!(&f.data[i..i + 4], &[30, 30, 200, 255]);
+    }
+
+    #[test]
+    fn parallel_rgb_and_rgba_bgra_conversions_are_bit_exact() {
+        // Exercise both below and above PARALLEL_PIXELS (600x500 = 300,000 pixels).
+        for (w, h) in [(3_u32, 2_u32), (600, 500)] {
+            let mut rgb_raw = Vec::with_capacity((w * h * 3) as usize);
+            let mut rgba_raw = Vec::with_capacity((w * h * 4) as usize);
+            let mut expected_opaque = Vec::with_capacity((w * h * 4) as usize);
+            let mut expected_alpha = Vec::with_capacity((w * h * 4) as usize);
+            for i in 0..(w * h) {
+                let r = (i % 251) as u8;
+                let g = ((i * 3) % 251) as u8;
+                let b = ((i * 7) % 251) as u8;
+                let a = if i == 17 { 128 } else { 255 };
+                rgb_raw.extend_from_slice(&[r, g, b]);
+                rgba_raw.extend_from_slice(&[r, g, b, a]);
+                expected_opaque.extend_from_slice(&[b, g, r, 255]);
+                expected_alpha.extend_from_slice(&[b, g, r, a]);
+            }
+            let bgra_rgb = rgb_to_bgra(image::RgbImage::from_raw(w, h, rgb_raw).unwrap());
+            assert_eq!((bgra_rgb.width, bgra_rgb.height), (w, h));
+            assert_eq!(bgra_rgb.data, expected_opaque);
+            let (bgra_rgba, has_alpha) = rgba_to_bgra(RgbaImage::from_raw(w, h, rgba_raw).unwrap());
+            assert_eq!((bgra_rgba.width, bgra_rgba.height), (w, h));
+            assert_eq!(bgra_rgba.data, expected_alpha);
+            assert_eq!(has_alpha, w * h > 17);
+        }
+    }
+
+    #[test]
+    fn simd_shrink_opaque_preserves_bgra_channels_and_size() {
+        let mut data = Vec::with_capacity(64 * 48 * 4);
+        for _ in 0..(64 * 48) {
+            data.extend_from_slice(&[10, 80, 220, 255]);
+        }
+        let shrunk = shrink_bgra_opaque(Bgra { width: 64, height: 48, data }, 32);
+        assert_eq!((shrunk.width, shrunk.height), (32, 24));
+        assert_eq!(&shrunk.data[0..4], &[10, 80, 220, 255]);
     }
 }

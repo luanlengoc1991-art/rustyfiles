@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod geometry;
 pub mod ipc;
+pub mod nav;
 pub mod trace;
 pub mod lyrics;
 pub mod stream;
@@ -33,6 +34,9 @@ pub struct ShowOpts {
 pub struct LookManager {
     active: Option<WindowHandle<LookWindow>>,
     pinned: Vec<WindowHandle<LookWindow>>,
+    /// True when the active preview was opened standalone (double-click / CLI `Msg::Show`),
+    /// so arrow keys step through sibling folder files directly and the window takes focus.
+    standalone: bool,
     /// Küçük resim/simge önbelleği (önizleme pencereleri paylaşır).
     images: Option<Entity<crate::image_cache::ImageCache>>,
 }
@@ -101,13 +105,29 @@ impl LookManager {
         rf_win::look::hook::set_own_windows(hwnds);
     }
 
+    pub fn set_standalone(standalone: bool, cx: &mut App) {
+        Self::global(cx).standalone = standalone;
+    }
+
+    pub fn is_standalone(cx: &App) -> bool {
+        cx.try_global::<LookManager>().is_some_and(|m| m.standalone)
+    }
+
     pub fn show(path: PathBuf, opts: ShowOpts, cx: &mut App) {
         trace::start();
         // kabuk API'leri `C:/a/b` biçimini ayrıştıramaz (özellikler, küçük resimler boş gelir)
         let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+        let standalone = Self::is_standalone(cx);
         if opts.pin {
             Self::pin_current(cx);
-        } else if Self::with_active(cx, |v, w, cx| v.set_path(path.clone(), w, cx)).is_some() {
+        } else if Self::with_active(cx, |v, w, cx| {
+            v.set_path(path.clone(), w, cx);
+            if standalone {
+                w.activate_window();
+            }
+        })
+        .is_some()
+        {
             if opts.topmost {
                 Self::with_active(cx, |v, _, cx| v.set_topmost(true, cx));
             }
@@ -143,7 +163,7 @@ impl LookManager {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui_kit::size(px(r.w), px(r.h)) })),
             window_min_size: Some(gpui_kit::size(px(320.), px(180.))),
             window_background: backdrop(&s),
-            focus: s.look_focus_on_open,
+            focus: s.look_focus_on_open || Self::is_standalone(cx),
             ..TitleBar::window_options()
         };
         let show_in_taskbar = s.look_show_in_taskbar;
@@ -169,6 +189,8 @@ impl LookManager {
     pub fn close(cx: &mut App) {
         Self::with_active(cx, |_, w, _| w.remove_window());
         Self::global(cx).active = None;
+        viewers::image::clear_prefetch_cache();
+        nav::clear_cache();
         Self::report_windows(cx);
     }
 
@@ -186,6 +208,7 @@ impl LookManager {
         if Self::current_path(cx).as_ref() == Some(&path) {
             return;
         }
+        trace::start();
         Self::with_active(cx, |v, w, cx| v.set_path(path, w, cx));
     }
 

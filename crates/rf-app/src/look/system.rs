@@ -162,6 +162,7 @@ fn handle(m: HookMsg, cx: &mut App) {
             if visible {
                 LookManager::close(cx);
             } else if let Some(p) = m.path {
+                LookManager::set_standalone(false, cx);
                 cx.default_global::<LookSystem>().source = Some((m.ev.target, m.ev.hwnd));
                 show_filtered(p, ShowOpts::default(), cx);
                 watch_selection(cx);

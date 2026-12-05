@@ -192,14 +192,15 @@ impl LookWindow {
             }
         }));
         let focus = cx.focus_handle();
-        if cx.global::<LookSettings>().look_focus_on_open {
+        let focus_on_open = cx.global::<LookSettings>().look_focus_on_open || super::LookManager::is_standalone(cx);
+        if focus_on_open {
             window.focus(&focus, cx);
         }
         let hwnd = hwnd_of(window);
         // Opened without the keyboard ("focus on open" off), the window is never active, so it never stops being active either and
         // "close when another window is activated" did nothing (issue 235). Until it has been in front once, the window that was in
         // front when it opened (the file manager) is watched instead: another one coming forward closes it.
-        if !cx.global::<LookSettings>().look_focus_on_open {
+        if !focus_on_open {
             let opener = rf_win::window::foreground();
             cx.spawn_in(window, async move |this, cx| {
                 loop {
@@ -698,7 +699,7 @@ impl Render for LookWindow {
                         if v.viewer.on_key(k, m, window, cx) {
                             cx.notify();
                         } else {
-                            crate::look::app::step(matches!(k, "right" | "down"));
+                            crate::look::app::step(matches!(k, "right" | "down"), cx);
                         }
                     }
                     _ => {}

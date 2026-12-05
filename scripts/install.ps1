@@ -10,6 +10,7 @@ param(
     [switch]$NoBuild,
     [switch]$Desktop,
     [switch]$Default,
+    [switch]$Media,
     [switch]$Uninstall
 )
 $classes = "HKCU:\Software\Classes"
@@ -17,6 +18,8 @@ $winE = "$classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"
 $fmKeys = @("$classes\Folder\shell\open", "$classes\Folder\shell\explore", $winE)
 # zip (CompressedFolder) / 7z, rar, tar… (ArchiveFolder) verbs: older versions pointed them here
 $archiveKeys = @("$classes\CompressedFolder\shell\open", "$classes\ArchiveFolder\shell\open")
+$dlImageExts = @('.jpg', '.jpeg', '.jfif', '.jpe', '.png', '.apng', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.heic', '.heif', '.avif', '.svg', '.psd', '.jxl', '.tga', '.qoi', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.raf', '.orf', '.rw2')
+$dlVideoExts = @('.mp4', '.m4v', '.mov', '.mkv', '.webm', '.avi', '.wmv', '.flv', '.mpeg', '.mpg', '.ts', '.m2ts', '.mts', '.mxf', '.3gp', '.ogv')
 function Set-Verb($key, $command) {
     New-Item -Path $key -Force | Out-Null
     Set-ItemProperty -Path $key -Name "(default)" -Value $command
@@ -46,6 +49,16 @@ if ($Uninstall) {
     }
     Remove-Item "HKCU:\Software\rustyfiles" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty "HKCU:\Software\RegisteredApplications" -Name "rustyfiles" -ErrorAction SilentlyContinue
+    # DirectLook image/video registration (Default apps / Open with)
+    Remove-Item "$classes\DirectLook.Image", "$classes\DirectLook.Video" -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($e in $dlImageExts) {
+        Remove-ItemProperty "$classes\$e\OpenWithProgids" -Name "DirectLook.Image" -ErrorAction SilentlyContinue
+    }
+    foreach ($e in $dlVideoExts) {
+        Remove-ItemProperty "$classes\$e\OpenWithProgids" -Name "DirectLook.Video" -ErrorAction SilentlyContinue
+    }
+    Remove-Item "HKCU:\Software\DirectLook" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty "HKCU:\Software\RegisteredApplications" -Name "DirectLook" -ErrorAction SilentlyContinue
     # Open/Save dialogs: Windows' own come back (only our registrations go)
     foreach ($c in '{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}', '{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}') {
         if ((Get-ItemProperty "$classes\CLSID\$c\InprocServer32" -ErrorAction SilentlyContinue).'(default)' -like "*rustyfiles_dialog.dll") {
@@ -203,6 +216,37 @@ if ($Default) {
         }
     }
     Write-Host "Folders and Win+E now open in rustyfiles. To undo: Settings > Advanced, or install.ps1 -Uninstall."
+}
+if ($Media -or $Default) {
+    $dlApp = Join-Path $dest "directlook.exe"
+    foreach ($entry in @(
+        @{ ProgId = "DirectLook.Image"; Desc = "DirectLook Image Viewer"; Exts = $dlImageExts },
+        @{ ProgId = "DirectLook.Video"; Desc = "DirectLook Video Player"; Exts = $dlVideoExts }
+    )) {
+        $progKey = "$classes\$($entry.ProgId)"
+        New-Item -Path "$progKey\DefaultIcon" -Force | Out-Null
+        New-Item -Path "$progKey\shell\open\command" -Force | Out-Null
+        Set-ItemProperty -Path $progKey -Name "(default)" -Value $entry.Desc
+        Set-ItemProperty -Path "$progKey\DefaultIcon" -Name "(default)" -Value "`"$dlApp`",0"
+        Set-ItemProperty -Path "$progKey\shell\open\command" -Name "(default)" -Value "`"$dlApp`" `"%1`""
+        foreach ($e in $entry.Exts) {
+            New-Item -Path "$classes\$e\OpenWithProgids" -Force | Out-Null
+            New-ItemProperty -Path "$classes\$e\OpenWithProgids" -Name $entry.ProgId -Value "" -PropertyType String -Force | Out-Null
+        }
+    }
+    $cap = "HKCU:\Software\DirectLook\Capabilities"
+    New-Item -Path "$cap\FileAssociations" -Force | Out-Null
+    Set-ItemProperty -Path $cap -Name "ApplicationName" -Value "DirectLook"
+    Set-ItemProperty -Path $cap -Name "ApplicationDescription" -Value "Ultra-fast image viewer and GPU hardware video player for rustyfiles"
+    foreach ($e in $dlImageExts) {
+        Set-ItemProperty -Path "$cap\FileAssociations" -Name $e -Value "DirectLook.Image"
+    }
+    foreach ($e in $dlVideoExts) {
+        Set-ItemProperty -Path "$cap\FileAssociations" -Name $e -Value "DirectLook.Video"
+    }
+    New-Item -Path "HKCU:\Software\RegisteredApplications" -Force | Out-Null
+    Set-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name "DirectLook" -Value "Software\DirectLook\Capabilities"
+    Write-Host "DirectLook registered for images and videos (Open with / Settings > Default apps > DirectLook)."
 }
 # DirectLook was stopped for the copy: start it again (Space on the desktop and in Explorer
 # needs it running; otherwise it only comes back at the next sign-in or rustyfiles launch)

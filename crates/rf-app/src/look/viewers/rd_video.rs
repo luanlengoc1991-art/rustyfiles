@@ -9,9 +9,9 @@ use std::path::Path;
 use rustdecoder::mp4::Codec;
 use rustdecoder::window::{Placement, VideoWindow, WindowOptions, WindowState};
 
-/// The route is on only when `RUSTYFILES_RUSTDECODER=1`.
+/// GPU hardware decoder route (on by default; set `RUSTYFILES_RUSTDECODER=0` to disable).
 pub fn enabled() -> bool {
-    std::env::var("RUSTYFILES_RUSTDECODER").is_ok_and(|v| v == "1")
+    !matches!(std::env::var("RUSTYFILES_RUSTDECODER").as_deref(), Ok("0" | "false" | "off"))
 }
 
 /// What the container says about a file rustdecoder might play.
@@ -125,10 +125,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_by_default() {
-        // the variable is not set in the test environment unless somebody asked for it
+    fn on_by_default_unless_disabled() {
+        // the variable is not set in the test environment unless somebody asked to override it
         if std::env::var_os("RUSTYFILES_RUSTDECODER").is_none() {
-            assert!(!enabled());
+            assert!(enabled());
         }
     }
 
