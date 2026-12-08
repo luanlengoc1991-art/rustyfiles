@@ -113,6 +113,13 @@ fn ext_badge(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_uppercase()
 }
 
+fn split_gallery_name(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() && name.len() - i <= 16 && !name[i..].contains(' ') => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
+}
+
 pub struct GalleryActions {
     pub on_open: std::rc::Rc<dyn Fn(PathBuf, bool, &mut Window, &mut App)>,
     pub on_filter: std::rc::Rc<dyn Fn(GalleryFilter, &mut App)>,
@@ -341,7 +348,7 @@ pub fn render_gallery(
                             .bottom(px(6.))
                             .gap_1()
                             .items_center()
-                            .when(is_vid, |d| {
+                            .when(is_vid || !ext.is_empty(), |d| {
                                 d.child(
                                     h_flex()
                                         .px_1p5()
@@ -352,7 +359,7 @@ pub fn render_gallery(
                                         .bg(hsla(0., 0., 0., 0.76))
                                         .text_color(white())
                                         .text_xs()
-                                        .child(Icon::new(L::Play).size(px(10.)))
+                                        .when(is_vid, |b| b.child(Icon::new(L::Play).size(px(10.))))
                                         .child(if ext.is_empty() { "VIDEO".to_string() } else { ext.clone() }),
                                 )
                             })
@@ -402,23 +409,19 @@ pub fn render_gallery(
                     .hover(|s| s.border_color(accent))
                     .cursor_pointer()
                     .child(visual)
-                    .child(
+                    .child({
+                        let (stem, ext_dot) = split_gallery_name(&name);
                         h_flex()
                             .w_full()
                             .px_2()
                             .py_1p5()
-                            .gap_1()
                             .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(name_col)
-                                    .child(name),
-                            ),
-                    )
+                            .text_xs()
+                            .text_color(name_col)
+                            .whitespace_nowrap()
+                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(stem.to_string()))
+                            .when(!ext_dot.is_empty(), |d| d.child(div().flex_shrink_0().child(ext_dot.to_string())))
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev: &ClickEvent, window, cx| {
                         let pin = ev.modifiers().shift || ev.modifiers().control;
@@ -632,5 +635,15 @@ mod tests {
         }
         assert_eq!(step_tile_px(s, true), TILE_STEPS[TILE_STEPS.len() - 1]);
         assert_eq!(step_tile_px(TILE_STEPS[0], false), TILE_STEPS[0]);
+    }
+
+    #[test]
+    fn split_gallery_name_keeps_extension_intact() {
+        assert_eq!(
+            super::split_gallery_name("LUAN GROUP — luangroup.asia copy (9x16).mp4"),
+            ("LUAN GROUP — luangroup.asia copy (9x16)", ".mp4")
+        );
+        assert_eq!(super::split_gallery_name("banner.webp"), ("banner", ".webp"));
+        assert_eq!(super::split_gallery_name("noext"), ("noext", ""));
     }
 }

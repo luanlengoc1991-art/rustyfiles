@@ -28,7 +28,7 @@ use super::menupoint::Via;
 use super::policy::{self, Refusal};
 use super::rename_check::{self, Check, Problem};
 use super::view::{DesktopView, Msg, Near, Renaming};
-use super::{names, source};
+use super::source;
 use crate::t;
 
 impl DesktopView {
@@ -376,9 +376,9 @@ impl DesktopView {
         if !self.may_change(std::slice::from_ref(id), cx) {
             return;
         }
-        let shown = cx.global::<crate::settings::Settings>().show_extensions && !names::extension_never_shown(&it.name);
-        let (text, select_to) = rename_check::edit_text(&it.name, it.is_dir, shown);
-        let hidden_ext = rename_check::hidden_extension(&it.name, it.is_dir, shown);
+        // Always edit only the stem and keep the original file extension locked so renaming cannot lose it.
+        let (text, select_to) = rename_check::edit_text(&it.name, it.is_dir, false);
+        let hidden_ext = rename_check::hidden_extension(&it.name, it.is_dir, false);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),

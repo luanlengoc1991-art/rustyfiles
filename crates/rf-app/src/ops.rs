@@ -927,12 +927,10 @@ impl FolderView {
         }
         let Some(ei) = self.cursor_entry() else { return };
         let e = self.entry(ei);
-        // Extensions hidden: edit only the name and keep the extension (as Explorer does)
-        let name = match self.hidden_extension(ei, cx) {
-            Some(_) => e.name[..e.stem_len()].to_string(),
-            None => e.name.to_string(),
-        };
-        let sel_end = if e.is_dir() { name.len() } else { e.stem_len().min(name.len()) };
+        // Edit only the stem and always preserve the file's extension so renaming never breaks the file type.
+        let (stem, _) = split_locked_ext(&e.name, e.is_dir());
+        let name = stem.to_string();
+        let sel_end = name.len();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
@@ -969,13 +967,6 @@ impl FolderView {
         cx.notify();
     }
 
-    /// The extension (with its dot) that the list hides for this entry, if any.
-    pub(crate) fn hidden_extension(&self, ei: u32, cx: &App) -> Option<String> {
-        let e = self.entry(ei);
-        let hidden = !cx.global::<crate::settings::Settings>().show_extensions && !e.is_dir() && !e.ext.is_empty();
-        hidden.then(|| e.name[e.stem_len()..].to_string())
-    }
-
     pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_rename_quietly(window, cx);
     }
@@ -991,11 +982,9 @@ impl FolderView {
         let typed = input.read(cx).value().trim().to_string();
         // characters Windows does not allow: tidied rather than refused, so that what was typed is not lost (issue 370)
         let typed = if cx.global::<crate::settings::Settings>().fix_name_characters { rf_core::rename::tidy_name(&typed) } else { typed };
-        let new_name = match self.hidden_extension(ei, cx) {
-            Some(ext) if !typed.is_empty() => format!("{typed}{ext}"),
-            _ => typed,
-        };
+        let is_dir = self.entry(ei).is_dir();
         let old = self.entry(ei).name.to_string();
+        let new_name = finish_locked_rename(&old, is_dir, &typed);
         self.set_renaming(None, None);
         // the list has the keyboard again from here on: a dialog opened below gives it back to the list when it closes
         window.focus(&self.focus, cx);
@@ -1830,4 +1819,109 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
             _ => {}
         }
     }).detach();
+}
+
+/// Splits a file's editable stem and its locked extension (including the leading dot).
+/// Folders, dotfiles without a stem (`.gitignore`), extensionless files, and dots followed by
+/// spaces or > 15 characters (e.g. `"1. Intro notes"`) keep an empty extension so the whole name is editable.
+pub(crate) fn split_locked_ext(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        return (name, "");
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() && name.len() - i <= 16 && !name[i..].contains(' ') => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
+}
+
+/// Combines the user-typed stem with the original file's locked extension so renaming never strips
+/// or breaks the file extension. If the user also typed the exact same extension at the end out of
+/// habit, it is not doubled.
+pub(crate) fn finish_locked_rename(old_name: &str, is_dir: bool, typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return String::new();
+    }
+    let (old_stem, ext) = split_locked_ext(old_name, is_dir);
+    if ext.is_empty() {
+        return typed.to_string();
+    }
+    if typed == old_stem {
+        return old_name.to_string();
+    }
+    let ext_chars = ext.chars().count();
+    let typed_chars: Vec<(usize, char)> = typed.char_indices().collect();
+    let stem = if typed_chars.len() > ext_chars {
+        let split_byte = typed_chars[typed_chars.len() - ext_chars].0;
+        if typed[split_byte..].to_lowercase() == ext.to_lowercase() {
+            &typed[..split_byte]
+        } else {
+            typed
+        }
+    } else {
+        typed
+    };
+    let stem = stem.trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        return String::new();
+    }
+    format!("{stem}{ext}")
+}
+
+#[cfg(test)]
+mod locked_rename_tests {
+    use super::{finish_locked_rename, split_locked_ext};
+
+    #[test]
+    fn split_locked_ext_separates_stem_and_real_extension() {
+        assert_eq!(
+            split_locked_ext("LUAN GROUP — luangroup.asia copy (9x16).mp4", false),
+            ("LUAN GROUP — luangroup.asia copy (9x16)", ".mp4")
+        );
+        assert_eq!(split_locked_ext("Rapor.PDF", false), ("Rapor", ".PDF"));
+        assert_eq!(split_locked_ext("model.safetensors", false), ("model", ".safetensors"));
+        assert_eq!(split_locked_ext("archive.tar.gz", false), ("archive.tar", ".gz"));
+        assert_eq!(split_locked_ext(".gitignore", false), (".gitignore", ""));
+        assert_eq!(split_locked_ext("README", false), ("README", ""));
+        assert_eq!(split_locked_ext("trailing.", false), ("trailing.", ""));
+        assert_eq!(split_locked_ext("1. Bai hoc dau tien", false), ("1. Bai hoc dau tien", ""));
+        assert_eq!(split_locked_ext("folder.v2", true), ("folder.v2", ""));
+    }
+
+    #[test]
+    fn finish_locked_rename_always_preserves_original_extension() {
+        let old = "LUAN GROUP — luangroup.asia copy (9x16).mp4";
+        assert_eq!(finish_locked_rename(old, false, "video quảng cáo mới"), "video quảng cáo mới.mp4");
+        assert_eq!(
+            finish_locked_rename(old, false, "LUAN GROUP — luangroup.asia"),
+            "LUAN GROUP — luangroup.asia.mp4",
+            "a dot inside a brand/domain name must not replace the real .mp4 extension"
+        );
+        assert_eq!(
+            finish_locked_rename(old, false, "video mới.mp4"),
+            "video mới.mp4",
+            "typing the same extension out of habit must not double it to .mp4.mp4"
+        );
+        assert_eq!(
+            finish_locked_rename("clip.MP4", false, "clip mới.mp4"),
+            "clip mới.MP4",
+            "original extension casing is preserved without doubling"
+        );
+        assert_eq!(finish_locked_rename("x.İİİ", false, "y"), "y.İİİ");
+        assert_eq!(finish_locked_rename("video.mp4", false, "clip mới."), "clip mới.mp4");
+        assert_eq!(finish_locked_rename("video.mp4", false, "   "), "");
+        assert_eq!(finish_locked_rename("video.mp4", false, ".mp4"), "");
+        assert_eq!(finish_locked_rename("video.mp4", false, "..."), "");
+        assert_eq!(
+            finish_locked_rename("dup.mp4.mp4", false, "dup.mp4"),
+            "dup.mp4.mp4",
+            "pressing Enter without changing the stem is a clean no-op"
+        );
+        assert_eq!(
+            finish_locked_rename("broken_file_without_ext", false, "restored.mp4"),
+            "restored.mp4",
+            "an extensionless file can still be given an extension"
+        );
+        assert_eq!(finish_locked_rename("Folder.2026", true, "Folder 2027"), "Folder 2027");
+    }
 }

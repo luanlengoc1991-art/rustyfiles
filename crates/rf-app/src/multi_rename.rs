@@ -23,10 +23,10 @@ pub struct Item {
     pub ei: u32,
     /// Its name when the rename began (rows find their item by it).
     pub old: String,
-    /// What its box holds: the name, or the name without its extension when the list hides extensions.
+    /// What its box holds: only the editable stem (without the locked extension).
     pub text: String,
-    /// The extension the list hides for it (with its dot), put back when the name is applied.
-    pub hidden_ext: Option<String>,
+    /// The file's locked extension (with its dot), shown on the row and put back when applied.
+    pub locked_ext: Option<String>,
 }
 
 /// The rename under way.
@@ -48,11 +48,21 @@ impl Multi {
         self.shown(ei, modified_ms, created_ms)
     }
 
-    /// The name `ei` would get now, as its row shows it (tokens filled in), when it is one of the items.
-    pub fn shown(&self, ei: u32, modified_ms: i64, created_ms: i64) -> Option<String> {
+    /// The stem `ei` has now (tokens filled in), when it is one of the items.
+    pub fn stem(&self, ei: u32, modified_ms: i64, created_ms: i64) -> Option<String> {
         let k = self.items.iter().position(|i| i.ei == ei)?;
         let text = &self.items[k].text;
         Some(if self.tokens { rename::fill_tokens(text, k as i64 + 1, modified_ms, created_ms) } else { text.clone() })
+    }
+
+    /// The full name `ei` would get now, as its row shows it (tokens filled in + locked extension), when it is one of the items.
+    pub fn shown(&self, ei: u32, modified_ms: i64, created_ms: i64) -> Option<String> {
+        let k = self.items.iter().position(|i| i.ei == ei)?;
+        let stem = self.stem(ei, modified_ms, created_ms)?;
+        Some(match &self.items[k].locked_ext {
+            Some(ext) if !stem.trim().is_empty() => format!("{stem}{ext}"),
+            _ => stem,
+        })
     }
 }
 
@@ -84,20 +94,14 @@ impl FolderView {
         let items: Vec<Item> = order
             .iter()
             .map(|&ei| {
-                let hidden_ext = self.hidden_extension(ei, cx);
-                let name = self.entry(ei).name.to_string();
-                let text = match &hidden_ext {
-                    Some(ext) => name[..name.len() - ext.len()].to_string(),
-                    None => name,
-                };
-                Item { ei, old: self.entry(ei).name.to_string(), text, hidden_ext }
+                let e = self.entry(ei);
+                let (stem, ext) = crate::ops::split_locked_ext(&e.name, e.is_dir());
+                let locked_ext = (!ext.is_empty()).then(|| ext.to_string());
+                Item { ei, old: e.name.to_string(), text: stem.to_string(), locked_ext }
             })
             .collect();
         let lead_text = items.iter().find(|i| i.ei == lead).map(|i| i.text.clone()).unwrap_or_default();
-        // the cursor at the end of the name (before a shown extension): a selection replaced would replace different parts of names of
-        // different lengths
-        let e = self.entry(lead);
-        let at = if e.is_dir() || self.hidden_extension(lead, cx).is_some() { lead_text.len() } else { e.stem_len().min(lead_text.len()) };
+        let at = lead_text.len();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(lead_text.clone()));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => this.multi_sync(cx),
@@ -186,15 +190,12 @@ impl FolderView {
         for it in &m.items {
             let e = self.entry(it.ei);
             let old = e.name.to_string();
-            let shown = m.shown(it.ei, e.modified_ms, e.created_ms).unwrap_or_default();
-            let mut text = shown.trim().to_string();
+            let stem = m.stem(it.ei, e.modified_ms, e.created_ms).unwrap_or_default();
+            let mut text = stem.trim().to_string();
             if fix {
                 text = rename::tidy_name(&text);
             }
-            let new = match &it.hidden_ext {
-                Some(ext) if !text.is_empty() => format!("{text}{ext}"),
-                _ => text,
-            };
+            let new = crate::ops::finish_locked_rename(&old, e.is_dir(), &text);
             if let Err(err) = rename::validate(&new) {
                 problems.push(format!("{old} → {new}: {}", crate::i18n::td(&err.to_string())));
             }

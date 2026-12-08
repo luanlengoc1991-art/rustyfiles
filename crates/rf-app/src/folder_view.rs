@@ -1475,7 +1475,7 @@ impl FolderView {
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let list_text = crate::settings::list_text_px(window);
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
-        let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
+        let show_ext = true;
         let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
         let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
         let p = Palette::for_window(window);
@@ -1499,48 +1499,58 @@ impl FolderView {
             // went to a box that was not on the screen)
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let name_el: AnyElement = match rename_input {
-                Some(inp) => div()
-                    .capture_key_down({
-                        let input = inp.clone();
-                        cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                    })
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.))
-                    .ml(px(-RENAME_INSET))
-                    .px(px(RENAME_INSET - 1.))
-                    .rounded(px(4.))
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.accent)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // several items renamed at once: the right button inserts a number or a date (issue 435)
-                    // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                            this.multi_rename_menu(window, cx);
-                        }
-                    }))
-                    // a press anywhere else applies the new name, as in Explorer (issue 180)
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(crate::text_menu::input(&inp).appearance(false).small().px_0())
-                    .into_any_element(),
-                None => div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .when(dim, |d| d.opacity(0.6))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                    .child(crate::rtl::display_text(&self.row_label(e, show_ext, self.renamed.as_ref())))
-                    .into_any_element(),
+                Some(inp) => {
+                    let locked_ext = crate::ops::split_locked_ext(&e.name, is_dir).1.to_string();
+                    h_flex()
+                        .capture_key_down({
+                            let input = inp.clone();
+                            cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(24.))
+                        .ml(px(-RENAME_INSET))
+                        .px(px(RENAME_INSET - 1.))
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(p.accent)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // several items renamed at once: the right button inserts a number or a date (issue 435)
+                        // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
+                        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            if this.multi.is_some() && ev.button == MouseButton::Right {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            if this.multi.is_some() && ev.button == MouseButton::Right {
+                                cx.stop_propagation();
+                                this.multi_rename_menu(window, cx);
+                            }
+                        }))
+                        // a press anywhere else applies the new name, as in Explorer (issue 180)
+                        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
+                        .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0()))
+                        .when(!locked_ext.is_empty(), |d| {
+                            d.child(div().flex_shrink_0().pl_1().text_xs().text_color(p.text_secondary).child(locked_ext))
+                        })
+                        .into_any_element()
+                }
+                None => {
+                    let shown = self.row_label(e, show_ext, self.renamed.as_ref());
+                    let (stem, ext) = split_for_ellipsis(&shown, is_dir);
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .when(dim, |d| d.opacity(0.6))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
+                        .child(div().min_w_0().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(stem)))
+                        .when(!ext.is_empty(), |d| d.child(div().flex_shrink_0().child(ext.to_string())))
+                        .into_any_element()
+                }
             };
             out.push(
                 h_flex()
@@ -3848,7 +3858,7 @@ impl FolderView {
         if rows != before || view.size.height <= px(1.) {
             window.request_animation_frame();
         }
-        let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
+        let show_ext = true;
         let widths = self.list_column_widths(rows, show_ext, window);
         let mut x = LIST_PAD_LEFT;
         self.list_cols = widths
@@ -4034,7 +4044,7 @@ impl FolderView {
         // the picture is asked for at the screen's pixels: at 150 % and more the tile shows more pixels than the size step's own,
         // and a folder (Windows' own picture of it) came out blurred (issue 253)
         let thumb_px = picture_px(thumb_px, visual_px, window.scale_factor());
-        let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
+        let show_ext = true;
         let renamed = self.renamed.clone();
         let mut out = Vec::with_capacity(range.len());
         let units = self.grid_grouped().then(|| self.grid_units_now());
@@ -4206,101 +4216,20 @@ impl FolderView {
         let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei));
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
         let label: AnyElement = match rename_input {
-            // the text stays where the label was: centered, the label's size
-            Some(inp) => div()
-                .capture_key_down({
-                    let input = inp.clone();
-                    cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                })
-                .w_full()
-                .h(px(24.))
-                // the label's line is shorter than the box: center the box on it
-                .mt(px(-4.))
-                .rounded(px(4.))
-                .bg(p.card_bg)
-                .border_1()
-                .border_color(p.accent)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // several items renamed at once: the right button inserts a number or a date (issue 435)
-                // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if this.multi.is_some() && ev.button == MouseButton::Right {
-                        cx.stop_propagation();
-                    }
-                }))
-                .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                    if this.multi.is_some() && ev.button == MouseButton::Right {
-                        cx.stop_propagation();
-                        this.multi_rename_menu(window, cx);
-                    }
-                }))
-                // a press anywhere else applies the new name, as in Explorer (issue 180)
-                .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                .child(crate::text_menu::input(&inp).appearance(false).small().px_1().text_xs().text_center())
-                .into_any_element(),
-            // a right-to-left name is split into its two lines here (issue 115: wrapped by GPUI, a long Persian name came out one
-            // letter per line)
-            None if crate::rtl::has_rtl(&e.name) => div()
-                .w_full()
-                .text_xs()
-                .line_height(px(TILE_NAME_LINE))
-                .text_center()
-                .when(dim, |d| d.opacity(0.6))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                .children(rtl_grid_lines(&self.row_label(e, show_ext, renamed.as_ref()), tile_w - px(12.), window).into_iter().map(|line| {
-                    div().w_full().whitespace_nowrap().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(&line))
-                }))
-                .into_any_element(),
-            None => div()
-                .w_full()
-                .text_xs()
-                .line_height(px(TILE_NAME_LINE))
-                .text_center()
-                .line_clamp(2 + extra_name_lines())
-                // a name longer than two lines ends in "…": without this the second line holds everything that is left and is
-                // cut at both ends by the tile ("ding Page HTML Tem"), which reads as a broken name
-                .text_ellipsis()
-                .when(dim, |d| d.opacity(0.6))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                .child(crate::rtl::display_text(&self.row_label(e, show_ext, renamed.as_ref())))
-                .into_any_element(),
-        };
-        let facts = (style == GridStyle::Cards).then(|| {
-            let mut f = vec![icons::type_label(e).to_string()];
-            if !e.is_dir() {
-                f.push(format::size(e.size));
-            } else if let Some(size) = card_dir_size.clone() {
-                f.push(size);
-            }
-            f.push(format::datetime(e.modified_ms));
-            f
-        });
-        let name_text = crate::rtl::display_text(&self.row_label(e, show_ext, renamed.as_ref()));
-        let renaming_here = self.renaming.as_ref().is_some_and(|(i, _)| *i == ei);
-        // Settings › "Show checkboxes when selecting items" in every layout, not only Details (issues 650, 667)
-        let show_checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
-        // (in the List the checkbox sits in the row ahead of the icon, as in Details: dropping it while renaming moved
-        // the icon and the edit box to the left, issue 831)
-        let list_check = (show_checkboxes && style == GridStyle::List).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
-        let corner_check = (show_checkboxes && !renaming_here && style != GridStyle::List).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
-        // (the rename box replaces the name line; the picture stays where it was: it was an empty box, discussion 610)
-        let base = if style != GridStyle::Tiles && renaming_here {
-            // the rename box replaces the name line
-            let inp = self.renaming.as_ref().map(|(_, i)| i.clone()).unwrap();
-            let icon_box = if style == GridStyle::Cards { visual_px + px(4.) } else { visual_px };
-            h_flex()
-                .px_2()
-                .map(|d| if style == GridStyle::Cards { d.gap_3() } else { d.gap_2() })
-                .items_center()
-                .children(list_check)
-                .child(div().size(icon_box).flex_shrink_0().flex().items_center().justify_center().child(visual))
-                .child(
-                // the box grows to the left (border + padding) so the text keeps its place
-                div()
-                    .flex_1()
+            // the text stays where the label was: centered, the label's size; locked extension remains visible directly
+            Some(inp) => {
+                let locked_ext = crate::ops::split_locked_ext(&e.name, e.is_dir()).1.to_string();
+                h_flex()
+                    .capture_key_down({
+                        let input = inp.clone();
+                        cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
+                    })
+                    .w_full()
                     .h(px(24.))
-                    .ml(px(-RENAME_INSET))
-                    .px(px(RENAME_INSET - 1.))
+                    // the label's line is shorter than the box: center the box on it
+                    .mt(px(-4.))
+                    .px_1()
+                    .items_center()
                     .rounded(px(4.))
                     .bg(p.card_bg)
                     .border_1()
@@ -4321,7 +4250,103 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(crate::text_menu::input(&inp).appearance(false).small().px_0()),
+                    .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0().text_xs().text_center()))
+                    .when(!locked_ext.is_empty(), |d| {
+                        d.child(div().flex_shrink_0().pl_0p5().text_xs().text_color(p.text_secondary).child(locked_ext))
+                    })
+                    .into_any_element()
+            }
+            // a right-to-left name is split into its two lines here (issue 115: wrapped by GPUI, a long Persian name came out one
+            // letter per line)
+            None if crate::rtl::has_rtl(&e.name) => div()
+                .w_full()
+                .text_xs()
+                .line_height(px(TILE_NAME_LINE))
+                .text_center()
+                .when(dim, |d| d.opacity(0.6))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
+                .children(rtl_grid_lines(&self.row_label(e, show_ext, renamed.as_ref()), tile_w - px(12.), window).into_iter().map(|line| {
+                    div().w_full().whitespace_nowrap().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(&line))
+                }))
+                .into_any_element(),
+            None => {
+                let shown = self.row_label(e, show_ext, renamed.as_ref());
+                let lines = tile_grid_lines(&shown, e.is_dir(), 2 + extra_name_lines(), tile_w - px(12.), window);
+                div()
+                    .w_full()
+                    .text_xs()
+                    .line_height(px(TILE_NAME_LINE))
+                    .text_center()
+                    .when(dim, |d| d.opacity(0.6))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
+                    .children(lines.iter().map(|line| {
+                        div().w_full().whitespace_nowrap().overflow_hidden().child(crate::rtl::display_text(line))
+                    }))
+                    .into_any_element()
+            }
+        };
+        let facts = (style == GridStyle::Cards).then(|| {
+            let mut f = vec![icons::type_label(e).to_string()];
+            if !e.is_dir() {
+                f.push(format::size(e.size));
+            } else if let Some(size) = card_dir_size.clone() {
+                f.push(size);
+            }
+            f.push(format::datetime(e.modified_ms));
+            f
+        });
+        let renaming_here = self.renaming.as_ref().is_some_and(|(i, _)| *i == ei);
+        // Settings › "Show checkboxes when selecting items" in every layout, not only Details (issues 650, 667)
+        let show_checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
+        // (in the List the checkbox sits in the row ahead of the icon, as in Details: dropping it while renaming moved
+        // the icon and the edit box to the left, issue 831)
+        let list_check = (show_checkboxes && style == GridStyle::List).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
+        let corner_check = (show_checkboxes && !renaming_here && style != GridStyle::List).then(|| self.selection_check(vi, selected, "cellgrp", &p, cx));
+        // (the rename box replaces the name line; the picture stays where it was: it was an empty box, discussion 610)
+        let base = if style != GridStyle::Tiles && renaming_here {
+            // the rename box replaces the name line
+            let locked_ext = crate::ops::split_locked_ext(&self.entries[ei as usize].name, self.entries[ei as usize].is_dir()).1.to_string();
+            let inp = self.renaming.as_ref().map(|(_, i)| i.clone()).unwrap();
+            let icon_box = if style == GridStyle::Cards { visual_px + px(4.) } else { visual_px };
+            h_flex()
+                .px_2()
+                .map(|d| if style == GridStyle::Cards { d.gap_3() } else { d.gap_2() })
+                .items_center()
+                .children(list_check)
+                .child(div().size(icon_box).flex_shrink_0().flex().items_center().justify_center().child(visual))
+                .child(
+                // the box grows to the left (border + padding) so the text keeps its place
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .ml(px(-RENAME_INSET))
+                    .px(px(RENAME_INSET - 1.))
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.accent)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // several items renamed at once: the right button inserts a number or a date (issue 435)
+                    // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
+                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        if this.multi.is_some() && ev.button == MouseButton::Right {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        if this.multi.is_some() && ev.button == MouseButton::Right {
+                            cx.stop_propagation();
+                            this.multi_rename_menu(window, cx);
+                        }
+                    }))
+                    // a press anywhere else applies the new name, as in Explorer (issue 180)
+                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
+                    .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0()))
+                    .when(!locked_ext.is_empty(), |d| {
+                        d.child(div().flex_shrink_0().pl_1().text_xs().text_color(p.text_secondary).child(locked_ext))
+                    }),
             )
         } else {
             match style {
@@ -4341,7 +4366,19 @@ impl FolderView {
                         .min_w_0()
                         .gap(px(CARD_LINE_GAP))
                         // (with Explorer's measures the name is in the list's 12 px and not heavier, as Explorer's Content and Tiles views write it)
-                        .child(div().map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm().font_weight(FontWeight::MEDIUM) }).line_height(px(CARD_NAME_LINE)).whitespace_nowrap().overflow_hidden().text_ellipsis().when(dim, |d| d.opacity(0.6)).on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).child(name_text.clone()))
+                        .child({
+                            let shown = self.row_label(e, show_ext, renamed.as_ref());
+                            let (stem, ext) = split_for_ellipsis(&shown, e.is_dir());
+                            h_flex()
+                                .min_w_0()
+                                .map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm().font_weight(FontWeight::MEDIUM) })
+                                .line_height(px(CARD_NAME_LINE))
+                                .whitespace_nowrap()
+                                .when(dim, |d| d.opacity(0.6))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
+                                .child(div().min_w_0().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(stem)))
+                                .when(!ext.is_empty(), |d| d.child(div().flex_shrink_0().child(ext.to_string())))
+                        })
                         .children(facts.unwrap_or_default().into_iter().map(|t| div().text_xs().line_height(px(CARD_FACT_LINE)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(t))),
                 ),
             GridStyle::List => h_flex()
@@ -6474,7 +6511,7 @@ impl FolderView {
         let list_text = crate::settings::list_text_px(window);
         let search_mode = self.is_search();
         let prefs = cx.global::<crate::settings::Settings>();
-        let show_ext = prefs.show_extensions;
+        let show_ext = true;
         let renamed = self.renamed.clone();
         let checkboxes = prefs.show_checkboxes;
         let hover_select = prefs.select_on_hover;
@@ -6568,7 +6605,7 @@ impl FolderView {
             let cat = icons::category(e);
             // (hidden, a cloud file not on this PC, or cut: issue 201)
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
-            let name: SharedString = crate::rtl::display_text(&self.row_label(e, show_ext, renamed.as_ref())).into();
+            let shown_row = self.row_label(e, show_ext, renamed.as_ref());
             let shell_icon = self
                 .parent_of(ei)
                 .map(|d| d.to_path_buf())
@@ -6701,48 +6738,56 @@ impl FolderView {
             let renaming_row = rename_input.is_some();
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
-                Some(inp) => div()
-                    .capture_key_down({
-                        let input = inp.clone();
-                        cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                    })
-                    .flex_1()
-                    // (as tall as the row at the tightest size)
-                    .h(row_h.min(px(24.)))
-                    .ml(px(-RENAME_INSET))
-                    .px(px(RENAME_INSET - 1.))
-                    .rounded(px(4.))
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.accent)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // several items renamed at once: the right button inserts a number or a date (issue 435)
-                    // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                            this.multi_rename_menu(window, cx);
-                        }
-                    }))
-                    // a press anywhere else applies the new name, as in Explorer (issue 180)
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(crate::text_menu::input(&inp).appearance(false).small().px_0())
-                    .into_any_element(),
+                Some(inp) => {
+                    let locked_ext = crate::ops::split_locked_ext(&e.name, e.is_dir()).1.to_string();
+                    h_flex()
+                        .capture_key_down({
+                            let input = inp.clone();
+                            cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        // (as tall as the row at the tightest size)
+                        .h(row_h.min(px(24.)))
+                        .ml(px(-RENAME_INSET))
+                        .px(px(RENAME_INSET - 1.))
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(p.accent)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // several items renamed at once: the right button inserts a number or a date (issue 435)
+                        // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
+                        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            if this.multi.is_some() && ev.button == MouseButton::Right {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            if this.multi.is_some() && ev.button == MouseButton::Right {
+                                cx.stop_propagation();
+                                this.multi_rename_menu(window, cx);
+                            }
+                        }))
+                        // a press anywhere else applies the new name, as in Explorer (issue 180)
+                        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
+                        .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0()))
+                        .when(!locked_ext.is_empty(), |d| {
+                            d.child(div().flex_shrink_0().pl_1().text_xs().text_color(p.text_secondary).child(locked_ext))
+                        })
+                        .into_any_element()
+                }
                 None => {
-                    let plain = div()
+                    let (stem, ext) = split_for_ellipsis(&shown_row, e.is_dir());
+                    let plain = h_flex()
                         .min_w_0()
                         .flex_shrink(1.)
-                        .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_ellipsis()
                         .when(dim, |d| d.opacity(0.6))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                        .child(name);
+                        .child(div().min_w_0().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(stem)))
+                        .when(!ext.is_empty(), |d| d.child(div().flex_shrink_0().child(ext.to_string())));
                     if arriving.iter().any(|n| n.eq_ignore_ascii_case(&e.name)) {
                         // still being written into: an arrow that breathes beside the name, until the transfer is over
                         h_flex()
@@ -7863,6 +7908,38 @@ mod tile_tests {
         assert_eq!(split("Notes. And more words here", false), ("Notes. And more words here", ""), "a dot in a sentence");
     }
 
+    #[test]
+    fn wrapped_tile_names_always_keep_their_extension_visible() {
+        use super::{middle_ellipsis_keep_ext, wrap_tile_name};
+        let unit = |s: &str| s.chars().count() as f32;
+
+        // Short name fits on one line.
+        assert_eq!(wrap_tile_name("DỰ ÁN.mp4", false, 2, 18.0, &unit), vec!["DỰ ÁN.mp4"]);
+
+        // Medium name wraps onto two lines and keeps .mp4 whole.
+        assert_eq!(
+            wrap_tile_name("làm cho tôi 1 video 2.mp4", false, 2, 20.0, &unit),
+            vec!["làm cho tôi 1 video", "2.mp4"]
+        );
+
+        // Long video name wraps onto 2 lines and middle-ellipsizes the 2nd line while keeping .mp4 visible directly.
+        let lines = wrap_tile_name("LUAN GROUP — luangroup.asia copy (9x16).mp4", false, 2, 18.0, &unit);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], "LUAN GROUP —");
+        assert!(lines[1].ends_with("16).mp4"), "expected .mp4 and trailing suffix visible: {:?}", lines[1]);
+        assert!(lines[1].contains('…') && unit(&lines[1]) <= 18.0, "{:?}", lines[1]);
+
+        // Unbroken continuous filename never splits the extension across lines and keeps .safetensors visible.
+        let cont = wrap_tile_name("2026_12_08_very_long_continuous_model_checkpoint_v3.safetensors", false, 2, 20.0, &unit);
+        assert_eq!(cont.len(), 2, "{cont:?}");
+        assert!(cont[1].ends_with(".safetensors"), "{cont:?}");
+        assert!(cont.iter().all(|l| unit(l) <= 20.0), "{cont:?}");
+
+        // Narrow width still keeps .mp4 visible directly.
+        let narrow = middle_ellipsis_keep_ext("luangroup_quang_cao_tiktok.mp4", false, 10.0, &unit);
+        assert!(narrow.ends_with(".mp4") && unit(&narrow) <= 10.0, "{narrow}");
+    }
+
     /// A tile's picture is asked for at the pixels its box has on the screen when that is more than the size step's own, and at
     /// those pixels exactly (issue 253).
     #[test]
@@ -8148,7 +8225,7 @@ fn static_column(
             uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, cx: &mut App| {
                 // the same name and icon as the current column's rows: hidden extensions stay hidden (issue 242) and the icons are
                 // the ones the list uses, not the app's own beside the system's (issues 225, 265)
-                let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
+                let show_ext = true;
                 // Settings → "Alternating row colors", as in Details; the folder on the path is as dark as a hovered row, so that it
                 // still stands out from the shaded rows
                 let alternating = cx.global::<crate::settings::Settings>().alternating_rows;
@@ -8182,7 +8259,16 @@ fn static_column(
                                 Some(im) => img(im.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
                                 None => crate::settings::loading_icon(icons::icon_for(cat), px(16.), theme::kind_color(cat, pal.dark), is_dir),
                             })
-                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&shown_name(e, show_ext))))
+                            .child({
+                                let shown = shown_name(e, show_ext);
+                                let (stem, ext) = split_for_ellipsis(&shown, is_dir);
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .child(div().min_w_0().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(stem)))
+                                    .when(!ext.is_empty(), |d| d.child(div().flex_shrink_0().child(ext.to_string())))
+                            })
                             .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(pal.text_tertiary)))
                             // the press is the row's: the list's background under the columns took it as a click on nothing and
                             // cleared the selection, which took this column away before the button came up, and the click was lost
@@ -8885,6 +8971,191 @@ fn cut_to_width(text: &str, avail: Pixels, width: &dyn Fn(&str) -> Pixels) -> St
         }
     }
     "…".to_string()
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct TileWrapKey {
+    name: String,
+    is_dir: bool,
+    max_lines: u8,
+    avail_qpx: u32,
+    font_qpx: u32,
+}
+
+/// Cached multi-line tile label wrapper for `GridStyle::Tiles` that always keeps the file's
+/// extension (`.mp4`, `.jpg`, `.safetensors`, …) visible directly on the final line.
+fn tile_grid_lines(name: &str, is_dir: bool, max_lines: usize, avail: Pixels, window: &Window) -> Arc<[String]> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<TileWrapKey, Arc<[String]>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let size = rems(0.75).to_pixels(window.rem_size());
+    let avail_f = f32::from(avail).max(16.0);
+    let font_f = f32::from(size).max(1.0);
+    let key = TileWrapKey {
+        name: name.to_string(),
+        is_dir,
+        max_lines: max_lines.min(8) as u8,
+        avail_qpx: (avail_f * 4.0) as u32,
+        font_qpx: (font_f * 4.0) as u32,
+    };
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let style = window.text_style();
+    let measure = |s: &str| -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        let text: SharedString = s.to_string().into();
+        let run = style.to_run(text.len());
+        f32::from(window.text_system().shape_line(text, size, &[run], None).width)
+    };
+    let wrapped: Arc<[String]> = wrap_tile_name(name, is_dir, max_lines, avail_f, &measure).into();
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        map.insert(key, wrapped.clone());
+    });
+    wrapped
+}
+
+fn longest_tile_prefix(s: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> usize {
+    let ends: Vec<usize> = s.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    if ends.is_empty() {
+        return 0;
+    }
+    if measure(&s[..ends[0]]) > max_w {
+        return ends[0];
+    }
+    let (mut lo, mut hi) = (1usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&s[..ends[mid - 1]]) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    ends[lo - 1]
+}
+
+fn middle_ellipsis_keep_ext(text: &str, is_dir: bool, max_w: f32, measure: &dyn Fn(&str) -> f32) -> String {
+    if text.is_empty() || measure(text) <= max_w {
+        return text.to_string();
+    }
+    let (stem, ext) = split_for_ellipsis(text, is_dir);
+    if !ext.is_empty() {
+        let stem_chars: Vec<(usize, char)> = stem.char_indices().collect();
+        let max_extra = 3usize.min(stem_chars.len().saturating_sub(1));
+        for extra in (0..=max_extra).rev() {
+            let tail_start = if extra == 0 { stem.len() } else { stem_chars[stem_chars.len() - extra].0 };
+            let tail = &text[tail_start..];
+            let max_head = stem_chars.len() - extra;
+            if max_head == 0 {
+                continue;
+            }
+            let fits = |head_n: usize| -> bool {
+                let head_end = stem_chars[head_n - 1].0 + stem_chars[head_n - 1].1.len_utf8();
+                let head = stem[..head_end].trim_end();
+                measure(&format!("{head}…{tail}")) <= max_w
+            };
+            if fits(1) {
+                let (mut lo, mut hi) = (1usize, max_head);
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if fits(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let head_end = stem_chars[lo - 1].0 + stem_chars[lo - 1].1.len_utf8();
+                let head = stem[..head_end].trim_end();
+                return format!("{head}…{tail}");
+            }
+        }
+        let ellip_ext = format!("…{ext}");
+        return if measure(&ellip_ext) <= max_w { ellip_ext } else { ext.to_string() };
+    }
+
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let mut tail_n = 4usize.min(n.saturating_sub(1)).max(1);
+    loop {
+        let tail = &text[chars[n - tail_n].0..];
+        let fits = |head_n: usize| -> bool {
+            let head_end = if head_n == 0 { 0 } else { chars[head_n - 1].0 + chars[head_n - 1].1.len_utf8() };
+            let head = text[..head_end].trim_end();
+            measure(&format!("{head}…{tail}")) <= max_w
+        };
+        if fits(1) || tail_n == 1 {
+            let max_head = n - tail_n;
+            let (mut lo, mut hi) = (0usize, max_head);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let head_end = if lo == 0 { 0 } else { chars[lo - 1].0 + chars[lo - 1].1.len_utf8() };
+            let head = text[..head_end].trim_end();
+            return format!("{head}…{tail}");
+        }
+        tail_n -= 1;
+    }
+}
+
+fn wrap_tile_name(name: &str, is_dir: bool, max_lines: usize, max_w: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
+    let name = name.trim();
+    let max_lines = max_lines.max(1);
+    if name.is_empty() || measure(name) <= max_w {
+        return vec![name.to_string()];
+    }
+    if max_lines == 1 {
+        return vec![middle_ellipsis_keep_ext(name, is_dir, max_w, measure)];
+    }
+    let (_, full_ext) = split_for_ellipsis(name, is_dir);
+    let mut lines = Vec::with_capacity(max_lines);
+    let mut rest = name;
+    let breaks_after = |c: char| matches!(c, ' ' | '-' | '_' | '.' | '(' | '[' | ',' | '+' | '&' | '—' | '–');
+    for _ in 0..(max_lines - 1) {
+        if measure(rest) <= max_w {
+            break;
+        }
+        let stem_limit = rest.len().saturating_sub(full_ext.len());
+        if stem_limit == 0 {
+            break;
+        }
+        let fit = longest_tile_prefix(rest, max_w, measure).min(stem_limit);
+        if fit == 0 {
+            break;
+        }
+        let allowed = |p: usize| {
+            rest.is_char_boundary(p)
+                && p > 0
+                && p < stem_limit
+                && (rest[..p].chars().next_back().is_some_and(breaks_after) || rest[p..].starts_with(' '))
+        };
+        let cut = (1..=fit)
+            .rev()
+            .find(|&p| allowed(p))
+            .filter(|&p| measure(rest[..p].trim_end()) * 3.0 >= max_w.min(measure(rest)))
+            .unwrap_or(fit);
+        let line = rest[..cut].trim_end().to_string();
+        let next_rest = rest[cut..].trim_start();
+        if line.is_empty() || next_rest.is_empty() {
+            break;
+        }
+        lines.push(line);
+        rest = next_rest;
+    }
+    lines.push(middle_ellipsis_keep_ext(rest, is_dir, max_w, measure));
+    lines
 }
 
 /// The shared layout's (row, grid) sizes after the default sizes of Settings went from `before` to `now`: the one that changed is

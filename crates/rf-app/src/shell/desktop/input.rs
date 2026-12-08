@@ -139,7 +139,7 @@ impl DesktopView {
         }
         let Some(ch) = ev.keystroke.key_char.as_ref() else { return };
         let names: Vec<(ItemId, String)> = {
-            let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
+            let show_ext = true;
             self.placed.iter().filter_map(|p| self.item(&p.id).map(|it| (p.id.clone(), self.shown_name(it, show_ext)))).collect()
         };
         if let Some(id) = self.typing.key(ch, now, &names, self.sel.cursor.as_ref()) {

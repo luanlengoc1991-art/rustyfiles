@@ -1096,7 +1096,8 @@ impl Render for DesktopView {
         self.want_wallpaper(want, cx);
 
         let settings = cx.global::<crate::settings::Settings>();
-        let (show_ext, thumbs) = (settings.show_extensions, settings.show_thumbnails);
+        let (_, thumbs) = (settings.show_extensions, settings.show_thumbnails);
+        let show_ext = true;
         let frame = match (self.tl, self.backend.as_ref()) {
             (Some(tl), Some(b)) => Some(Frame { p, tl, show_ext, thumbs, shadow: b.label_shadow, font: self.map.len(tl.font as f32), icon_px: tl.icon }),
             _ => None,

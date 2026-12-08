@@ -53,8 +53,26 @@ pub fn check(old: &str, typed: &str, hidden_ext: Option<&str>, siblings: &[&str]
         return Check::Unchanged;
     }
     let new_name = match hidden_ext {
-        Some(ext) => format!("{typed}{ext}"),
-        None => typed.to_string(),
+        Some(ext) if !ext.is_empty() => {
+            let ext_chars = ext.chars().count();
+            let typed_chars: Vec<(usize, char)> = typed.char_indices().collect();
+            let stem = if typed_chars.len() > ext_chars {
+                let split_byte = typed_chars[typed_chars.len() - ext_chars].0;
+                if typed[split_byte..].to_lowercase() == ext.to_lowercase() {
+                    &typed[..split_byte]
+                } else {
+                    typed
+                }
+            } else {
+                typed
+            };
+            let stem = stem.trim_end_matches(['.', ' ']);
+            if stem.is_empty() {
+                return Check::Unchanged;
+            }
+            format!("{stem}{ext}")
+        }
+        _ => typed.to_string(),
     };
     if new_name == old {
         return Check::Unchanged;
@@ -110,6 +128,7 @@ mod tests {
     #[test]
     fn a_good_new_name_is_renamed_with_its_hidden_extension() {
         assert_eq!(check("a.txt", "b", Some(".txt"), &["c.txt"]), Check::Rename("b.txt".into()));
+        assert_eq!(check("a.txt", "b.txt", Some(".txt"), &["c.txt"]), Check::Rename("b.txt".into()));
         assert_eq!(check("a.txt", "  b.md  ", None, &[]), Check::Rename("b.md".into()));
         assert_eq!(check("Dir", "Dir 2", None, &["other"]), Check::Rename("Dir 2".into()));
     }
