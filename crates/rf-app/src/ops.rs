@@ -1851,7 +1851,7 @@ pub(crate) fn finish_locked_rename(old_name: &str, is_dir: bool, typed: &str) ->
     }
     let ext_chars = ext.chars().count();
     let typed_chars: Vec<(usize, char)> = typed.char_indices().collect();
-    let stem = if typed_chars.len() > ext_chars {
+    let stem = if typed_chars.len() >= ext_chars {
         let split_byte = typed_chars[typed_chars.len() - ext_chars].0;
         if typed[split_byte..].to_lowercase() == ext.to_lowercase() {
             &typed[..split_byte]
