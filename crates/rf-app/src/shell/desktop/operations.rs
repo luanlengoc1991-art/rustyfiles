@@ -379,7 +379,11 @@ impl DesktopView {
         // Always edit only the stem and keep the original file extension locked so renaming cannot lose it.
         let (text, select_to) = rename_check::edit_text(&it.name, it.is_dir, false);
         let hidden_ext = rename_check::hidden_extension(&it.name, it.is_dir, false);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(text, window, cx);
+            s
+        });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
@@ -387,16 +391,12 @@ impl DesktopView {
         });
         input.update(cx, |s, cx| {
             s.focus(window, cx);
+            s.select_all(window, cx);
             s.set_selected_range(0..select_to, cx);
-        });
-        // a focus target that is not part of the frame being drawn is dropped by GPUI: focus once more on the next frame
-        cx.on_next_frame(window, |this, window, cx| {
-            if let Some(r) = &this.renaming {
-                r.input.update(cx, |s, cx| s.focus(window, cx));
-            }
         });
         self.renaming = Some(Renaming { id: id.clone(), input, old: it.name, is_dir: it.is_dir, hidden_ext });
         self.rename_sub = Some(sub);
+        self.focus_rename_on_draw = true;
         cx.notify();
     }
 

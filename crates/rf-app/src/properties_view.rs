@@ -386,6 +386,7 @@ pub struct PropsView {
     frame_dark: Option<bool>,
     cancel: Arc<AtomicBool>,
     focus: FocusHandle,
+    name_click_select: Option<Point<Pixels>>,
 }
 
 impl Drop for PropsView {
@@ -443,10 +444,13 @@ impl PropsView {
         .detach();
         let single = paths.len() == 1 && !is_root(&paths[0]);
         let name = single.then(|| {
-            let n = file_name(&paths[0]);
+            let full = file_name(&paths[0]);
+            let is_dir = paths[0].is_dir();
+            let (stem, _) = crate::ops::split_locked_ext(&full, is_dir);
+            let stem = stem.to_string();
             cx.new(|cx| {
                 let mut s = InputState::new(window, cx);
-                s.set_value(n, window, cx);
+                s.set_value(stem, window, cx);
                 s
             })
         });
@@ -496,6 +500,7 @@ impl PropsView {
             frame_dark: None,
             cancel: Default::default(),
             focus: cx.focus_handle(),
+            name_click_select: None,
             locked: false,
             start_page: None,
         };
@@ -765,8 +770,10 @@ impl PropsView {
     fn renamed_to(&self, cx: &App) -> Option<String> {
         match (&self.name, self.single()) {
             (Some(n), Some(p)) => {
-                let v = n.read(cx).value().trim().to_string();
-                (v != file_name(p)).then_some(v)
+                let old = file_name(p);
+                let is_dir = p.is_dir();
+                let v = crate::ops::finish_locked_rename(&old, is_dir, &n.read(cx).value());
+                (!v.is_empty() && v != old).then_some(v)
             }
             _ => None,
         }
@@ -2189,7 +2196,71 @@ impl Render for PropsView {
         };
         let name: AnyElement = match (&self.name, &self.drive) {
             (_, Some(d)) => div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(d.display_name()).into_any_element(),
-            (Some(n), None) => text_field(&p, n),
+            (Some(n), None) => {
+                let locked_ext = self
+                    .single()
+                    .map(|path| crate::ops::split_locked_ext(&file_name(path), path.is_dir()).1.to_string())
+                    .unwrap_or_default();
+                let input_down = n.clone();
+                let input_up = n.clone();
+                let input_ext = n.clone();
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(30.))
+                    .px_2()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.content_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        if ev.button == MouseButton::Left && !input_down.read(cx).focus_handle(cx).is_focused(window) {
+                            this.name_click_select = Some(ev.position);
+                        }
+                    }))
+                    .capture_any_mouse_up(cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
+                        if ev.button == MouseButton::Left {
+                            if let Some(pos) = this.name_click_select.take() {
+                                let dx = f32::from(ev.position.x - pos.x);
+                                let dy = f32::from(ev.position.y - pos.y);
+                                if dx.hypot(dy) < 5.0 {
+                                    let target = input_up.clone();
+                                    cx.on_next_frame(window, move |_, window, cx| {
+                                        target.update(cx, |s, cx| {
+                                            s.focus(window, cx);
+                                            s.select_all(window, cx);
+                                            let len = s.value().len();
+                                            s.set_selected_range(0..len, cx);
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                    }))
+                    .child(div().flex_1().min_w_0().child(crate::text_menu::input(n).appearance(false)))
+                    .when(!locked_ext.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .pl_1()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    input_ext.update(cx, |s, cx| {
+                                        s.focus(window, cx);
+                                        s.select_all(window, cx);
+                                        let len = s.value().len();
+                                        s.set_selected_range(0..len, cx);
+                                    });
+                                })
+                                .child(locked_ext),
+                        )
+                    })
+                    .into_any_element()
+            }
             (None, None) => div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(crate::i18n::items(self.paths.len())).into_any_element(),
         };
 

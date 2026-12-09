@@ -880,6 +880,10 @@ pub struct FolderView {
     reselect_many: Option<(Vec<String>, Instant)>,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
+    /// Focus the mounted rename `Input` and select 100% of the stem on the frame right after it is drawn.
+    pub(crate) focus_rename_on_draw: bool,
+    /// Left-press position on an unfocused rename box so mouse-up selects the whole stem unless dragged.
+    rename_click_select: Option<Point<Pixels>>,
     /// Shown by the Open/Save dialog: opening a file picks it instead.
     picking: bool,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
@@ -1177,6 +1181,8 @@ impl FolderView {
             rename_after_load: false,
             reselect_many: None,
             pending_rename: false,
+            focus_rename_on_draw: false,
+            rename_click_select: None,
             picking: false,
             home_press: None,
             right_press: None,
@@ -1501,42 +1507,22 @@ impl FolderView {
             let name_el: AnyElement = match rename_input {
                 Some(inp) => {
                     let locked_ext = crate::ops::split_locked_ext(&e.name, is_dir).1.to_string();
-                    h_flex()
-                        .capture_key_down({
-                            let input = inp.clone();
-                            cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                        })
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(24.))
-                        .ml(px(-RENAME_INSET))
-                        .px(px(RENAME_INSET - 1.))
-                        .items_center()
-                        .rounded(px(4.))
-                        .bg(p.card_bg)
-                        .border_1()
-                        .border_color(p.accent)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // several items renamed at once: the right button inserts a number or a date (issue 435)
-                        // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if this.multi.is_some() && ev.button == MouseButton::Right {
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                            if this.multi.is_some() && ev.button == MouseButton::Right {
-                                cx.stop_propagation();
-                                this.multi_rename_menu(window, cx);
-                            }
-                        }))
-                        // a press anywhere else applies the new name, as in Explorer (issue 180)
-                        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                        .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0()))
-                        .when(!locked_ext.is_empty(), |d| {
-                            d.child(div().flex_shrink_0().pl_1().text_xs().text_color(p.text_secondary).child(locked_ext))
-                        })
-                        .into_any_element()
+                    Self::decorate_rename_box(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(24.))
+                            .ml(px(-RENAME_INSET))
+                            .px(px(RENAME_INSET - 1.))
+                            .items_center(),
+                        &inp,
+                        crate::text_menu::input(&inp).appearance(false).small().px_0(),
+                        locked_ext,
+                        false,
+                        &p,
+                        cx,
+                    )
+                    .into_any_element()
                 }
                 None => {
                     let shown = self.row_label(e, show_ext, self.renamed.as_ref());
@@ -4219,42 +4205,22 @@ impl FolderView {
             // the text stays where the label was: centered, the label's size; locked extension remains visible directly
             Some(inp) => {
                 let locked_ext = crate::ops::split_locked_ext(&e.name, e.is_dir()).1.to_string();
-                h_flex()
-                    .capture_key_down({
-                        let input = inp.clone();
-                        cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                    })
-                    .w_full()
-                    .h(px(24.))
-                    // the label's line is shorter than the box: center the box on it
-                    .mt(px(-4.))
-                    .px_1()
-                    .items_center()
-                    .rounded(px(4.))
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.accent)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // several items renamed at once: the right button inserts a number or a date (issue 435)
-                    // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                            this.multi_rename_menu(window, cx);
-                        }
-                    }))
-                    // a press anywhere else applies the new name, as in Explorer (issue 180)
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0().text_xs().text_center()))
-                    .when(!locked_ext.is_empty(), |d| {
-                        d.child(div().flex_shrink_0().pl_0p5().text_xs().text_color(p.text_secondary).child(locked_ext))
-                    })
-                    .into_any_element()
+                Self::decorate_rename_box(
+                    h_flex()
+                        .w_full()
+                        .h(px(24.))
+                        // the label's line is shorter than the box: center the box on it
+                        .mt(px(-4.))
+                        .px_1()
+                        .items_center(),
+                    &inp,
+                    crate::text_menu::input(&inp).appearance(false).small().px_0().text_xs().text_center(),
+                    locked_ext,
+                    true,
+                    &p,
+                    cx,
+                )
+                .into_any_element()
             }
             // a right-to-left name is split into its two lines here (issue 115: wrapped by GPUI, a long Persian name came out one
             // letter per line)
@@ -4316,37 +4282,21 @@ impl FolderView {
                 .child(div().size(icon_box).flex_shrink_0().flex().items_center().justify_center().child(visual))
                 .child(
                 // the box grows to the left (border + padding) so the text keeps its place
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.))
-                    .ml(px(-RENAME_INSET))
-                    .px(px(RENAME_INSET - 1.))
-                    .items_center()
-                    .rounded(px(4.))
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.accent)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // several items renamed at once: the right button inserts a number or a date (issue 435)
-                    // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                        if this.multi.is_some() && ev.button == MouseButton::Right {
-                            cx.stop_propagation();
-                            this.multi_rename_menu(window, cx);
-                        }
-                    }))
-                    // a press anywhere else applies the new name, as in Explorer (issue 180)
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0()))
-                    .when(!locked_ext.is_empty(), |d| {
-                        d.child(div().flex_shrink_0().pl_1().text_xs().text_color(p.text_secondary).child(locked_ext))
-                    }),
+                Self::decorate_rename_box(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(24.))
+                        .ml(px(-RENAME_INSET))
+                        .px(px(RENAME_INSET - 1.))
+                        .items_center(),
+                    &inp,
+                    crate::text_menu::input(&inp).appearance(false).small().px_0(),
+                    locked_ext,
+                    false,
+                    &p,
+                    cx,
+                ),
             )
         } else {
             match style {
@@ -4496,7 +4446,7 @@ impl FolderView {
         let on_icon = std::mem::take(&mut self.icon_hit);
         let on_text = std::mem::take(&mut self.text_hit);
         let was_renaming = self.renaming.is_some();
-        let had_focus = window.is_window_active() && self.focus.is_focused(window);
+        let had_focus = window.is_window_active();
         let was_only = self.visible.get(vi).is_some_and(|ei| self.selected.len() == 1 && self.selected.contains(ei));
         let was_selected = self.visible.get(vi).is_some_and(|ei| self.selected.contains(ei));
         self.slow_click = None;
@@ -5554,8 +5504,89 @@ impl FolderView {
         r: Option<(u32, Entity<gpui_kit::component::input::InputState>)>,
         sub: Option<Subscription>,
     ) {
+        if r.is_none() {
+            self.focus_rename_on_draw = false;
+            self.rename_click_select = None;
+        }
         self.renaming = r;
         self._rename_sub = sub;
+    }
+
+    fn decorate_rename_box(
+        box_div: Div,
+        inp: &Entity<gpui_kit::component::input::InputState>,
+        input_el: impl IntoElement,
+        locked_ext: String,
+        tight_ext_pad: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let input_key = inp.clone();
+        let input_down = inp.clone();
+        let input_up = inp.clone();
+        let input_ext = inp.clone();
+        let text_secondary = p.text_secondary;
+        box_div
+            .capture_key_down(cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input_key, ev, cx)))
+            .rounded(px(4.))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.accent)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // several items renamed at once: the right button inserts a number or a date (issue 435)
+            // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
+            .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if this.multi.is_some() && ev.button == MouseButton::Right {
+                    cx.stop_propagation();
+                } else if ev.button == MouseButton::Left && this.multi.is_none() && !input_down.read(cx).focus_handle(cx).is_focused(window) {
+                    this.rename_click_select = Some(ev.position);
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
+                if this.multi.is_some() && ev.button == MouseButton::Right {
+                    cx.stop_propagation();
+                    this.multi_rename_menu(window, cx);
+                } else if ev.button == MouseButton::Left {
+                    if let Some(pos) = this.rename_click_select.take() {
+                        let dx = f32::from(ev.position.x - pos.x);
+                        let dy = f32::from(ev.position.y - pos.y);
+                        if dx.hypot(dy) < 5.0 {
+                            let target = input_up.clone();
+                            cx.on_next_frame(window, move |_, window, cx| {
+                                target.update(cx, |s, cx| {
+                                    s.focus(window, cx);
+                                    s.select_all(window, cx);
+                                    let len = s.value().len();
+                                    s.set_selected_range(0..len, cx);
+                                });
+                            });
+                        }
+                    }
+                }
+            }))
+            // a press anywhere else applies the new name, as in Explorer (issue 180)
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
+            .child(div().flex_1().min_w_0().child(input_el))
+            .when(!locked_ext.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .map(|el| if tight_ext_pad { el.pl_0p5() } else { el.pl_1() })
+                        .text_xs()
+                        .text_color(text_secondary)
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            input_ext.update(cx, |s, cx| {
+                                s.focus(window, cx);
+                                s.select_all(window, cx);
+                                let len = s.value().len();
+                                s.set_selected_range(0..len, cx);
+                            });
+                        })
+                        .child(locked_ext),
+                )
+            })
     }
 
     /// Select these names (in the current folder) as soon as they're listed: a paste or a copy
@@ -6740,43 +6771,23 @@ impl FolderView {
                 // the box grows to the left (border + padding) so the text keeps its place
                 Some(inp) => {
                     let locked_ext = crate::ops::split_locked_ext(&e.name, e.is_dir()).1.to_string();
-                    h_flex()
-                        .capture_key_down({
-                            let input = inp.clone();
-                            cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
-                        })
-                        .flex_1()
-                        .min_w_0()
-                        // (as tall as the row at the tightest size)
-                        .h(row_h.min(px(24.)))
-                        .ml(px(-RENAME_INSET))
-                        .px(px(RENAME_INSET - 1.))
-                        .items_center()
-                        .rounded(px(4.))
-                        .bg(p.card_bg)
-                        .border_1()
-                        .border_color(p.accent)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // several items renamed at once: the right button inserts a number or a date (issue 435)
-                        // (in the capture phase: the text box takes the right button itself; opened on the release, as the list's own menu is)
-                        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if this.multi.is_some() && ev.button == MouseButton::Right {
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                            if this.multi.is_some() && ev.button == MouseButton::Right {
-                                cx.stop_propagation();
-                                this.multi_rename_menu(window, cx);
-                            }
-                        }))
-                        // a press anywhere else applies the new name, as in Explorer (issue 180)
-                        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                        .child(div().flex_1().min_w_0().child(crate::text_menu::input(&inp).appearance(false).small().px_0()))
-                        .when(!locked_ext.is_empty(), |d| {
-                            d.child(div().flex_shrink_0().pl_1().text_xs().text_color(p.text_secondary).child(locked_ext))
-                        })
-                        .into_any_element()
+                    Self::decorate_rename_box(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            // (as tall as the row at the tightest size)
+                            .h(row_h.min(px(24.)))
+                            .ml(px(-RENAME_INSET))
+                            .px(px(RENAME_INSET - 1.))
+                            .items_center(),
+                        &inp,
+                        crate::text_menu::input(&inp).appearance(false).small().px_0(),
+                        locked_ext,
+                        false,
+                        &p,
+                        cx,
+                    )
+                    .into_any_element()
                 }
                 None => {
                     let (stem, ext) = split_for_ellipsis(&shown_row, e.is_dir());
@@ -8542,12 +8553,24 @@ impl Render for FolderView {
             .detach();
         }
         if std::mem::take(&mut self.pending_rename) {
-            // Create the editor now, but focus it on the next frame: a focus target that is not
-            // part of the frame being drawn gets dropped by GPUI.
             self.begin_rename(window, cx);
+        }
+        if std::mem::take(&mut self.focus_rename_on_draw) {
+            // Focus and select 100% of the editable stem on the next frame right after this render
+            // mounts the rename Input into GPUI's dispatch tree.
             cx.on_next_frame(window, |this, window, cx| {
+                let multi = this.multi.is_some();
                 if let Some((_, inp)) = this.renaming.clone() {
-                    inp.update(cx, |s, cx| s.focus(window, cx));
+                    inp.update(cx, |s, cx| {
+                        let len = s.value().len();
+                        s.focus(window, cx);
+                        if multi {
+                            s.set_selected_range(len..len, cx);
+                        } else {
+                            s.select_all(window, cx);
+                            s.set_selected_range(0..len, cx);
+                        }
+                    });
                 }
             });
         }

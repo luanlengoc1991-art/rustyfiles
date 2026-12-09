@@ -14,7 +14,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::desktop::geom::{Rect, Rgb, Size};
@@ -175,6 +175,7 @@ pub struct DesktopView {
     pub(super) drag: Option<Drag>,
     pub(super) ext_hover: Option<(i32, i32)>,
     pub(super) renaming: Option<Renaming>,
+    pub(super) focus_rename_on_draw: bool,
     /// A new folder / file (or a rename the shell menu asked for) whose rename box opens as soon as the model shows the item; given up
     /// after a few seconds.
     pub(super) want_rename: Option<(ItemId, Instant)>,
@@ -359,6 +360,7 @@ impl DesktopView {
             drag: None,
             ext_hover: None,
             renaming: None,
+            focus_rename_on_draw: false,
             want_rename: None,
             reselect: None,
             near: None,
@@ -875,20 +877,33 @@ impl DesktopView {
         };
         let label_top = self.map.len(tl.label_top() as f32);
         let label: AnyElement = match (&renaming, &lines) {
-            (Some(inp), _) => div()
-                .absolute()
-                .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
-                .top(px(label_top - 2.0))
-                .w(px(w - self.map.len(tl.text_pad as f32)))
-                .h(px(24.))
-                .rounded(px(4.))
-                .bg(p.card_bg)
-                .border_1()
-                .border_color(p.accent)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(crate::text_menu::input(inp).appearance(false).small().px_1().text_xs().text_center())
-                .into_any_element(),
+            (Some(inp), _) => {
+                let locked_ext = self
+                    .renaming
+                    .as_ref()
+                    .filter(|r| r.id == it.id)
+                    .and_then(|r| r.hidden_ext.clone())
+                    .unwrap_or_default();
+                h_flex()
+                    .absolute()
+                    .left(px(self.map.len(tl.text_pad as f32 / 2.0)))
+                    .top(px(label_top - 2.0))
+                    .w(px(w - self.map.len(tl.text_pad as f32)))
+                    .h(px(24.))
+                    .px_1()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.accent)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(div().flex_1().min_w_0().child(crate::text_menu::input(inp).appearance(false).small().px_0().text_xs().text_center()))
+                    .when(!locked_ext.is_empty(), |d| {
+                        d.child(div().flex_shrink_0().pl_0p5().text_xs().text_color(p.text_secondary).child(locked_ext))
+                    })
+                    .into_any_element()
+            }
             (None, Some(l)) => {
                 let lh = self.map.len(tl.line_h as f32);
                 let mut col = div().absolute().left(px(self.map.len(tl.text_pad as f32))).top(px(label_top)).w(px(text_w)).flex().flex_col();
@@ -1083,6 +1098,18 @@ impl Render for DesktopView {
                 self.sel.only(&id);
                 self.begin_rename_of(&id, window, cx);
             }
+        }
+        if std::mem::take(&mut self.focus_rename_on_draw) {
+            cx.on_next_frame(window, |this, window, cx| {
+                if let Some(r) = &this.renaming {
+                    r.input.update(cx, |s, cx| {
+                        let len = s.value().len();
+                        s.focus(window, cx);
+                        s.select_all(window, cx);
+                        s.set_selected_range(0..len, cx);
+                    });
+                }
+            });
         }
 
         let vp = window.viewport_size();

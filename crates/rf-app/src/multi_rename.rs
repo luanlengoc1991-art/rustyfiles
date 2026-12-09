@@ -102,7 +102,11 @@ impl FolderView {
             .collect();
         let lead_text = items.iter().find(|i| i.ei == lead).map(|i| i.text.clone()).unwrap_or_default();
         let at = lead_text.len();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(lead_text.clone()));
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(lead_text.clone(), window, cx);
+            s
+        });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => this.multi_sync(cx),
             InputEvent::PressEnter { .. } => this.commit_multi_rename(window, cx),
@@ -116,6 +120,7 @@ impl FolderView {
             s.set_selected_range(at..at, cx);
         });
         self.set_renaming(Some((lead, input)), Some(sub));
+        self.focus_rename_on_draw = true;
         self.multi = Some(Multi { lead, items, before: lead_text, tokens: false });
         cx.notify();
         true

@@ -928,10 +928,12 @@ impl FolderView {
         let Some(ei) = self.cursor_entry() else { return };
         let e = self.entry(ei);
         // Edit only the stem and always preserve the file's extension so renaming never breaks the file type.
-        let (stem, _) = split_locked_ext(&e.name, e.is_dir());
-        let name = stem.to_string();
-        let sel_end = name.len();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let (name, sel_range, _) = editable_stem_and_selection(&e.name, e.is_dir());
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(name, window, cx);
+            s
+        });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
             // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
@@ -940,9 +942,11 @@ impl FolderView {
         });
         input.update(cx, |s, cx| {
             s.focus(window, cx);
-            s.set_selected_range(0..sel_end, cx);
+            s.select_all(window, cx);
+            s.set_selected_range(sel_range, cx);
         });
         self.set_renaming(Some((ei, input)), Some(sub));
+        self.focus_rename_on_draw = true;
         cx.notify();
     }
 
@@ -1868,9 +1872,33 @@ pub(crate) fn finish_locked_rename(old_name: &str, is_dir: bool, typed: &str) ->
     format!("{stem}{ext}")
 }
 
+/// Returns `(editable_stem, initial_selected_range, locked_extension)` when opening rename:
+/// 100% of the editable stem is selected (`0..stem.len()`) while the file extension stays locked outside.
+pub(crate) fn editable_stem_and_selection(name: &str, is_dir: bool) -> (String, std::ops::Range<usize>, String) {
+    let (stem, ext) = split_locked_ext(name, is_dir);
+    (stem.to_string(), 0..stem.len(), ext.to_string())
+}
+
 #[cfg(test)]
 mod locked_rename_tests {
-    use super::{finish_locked_rename, split_locked_ext};
+    use super::{editable_stem_and_selection, finish_locked_rename, split_locked_ext};
+
+    #[test]
+    fn editable_stem_selects_entire_name_excluding_image_or_file_extension() {
+        let (stem, sel, ext) = editable_stem_and_selection("anh_san_pham_01.jpg", false);
+        assert_eq!(stem, "anh_san_pham_01");
+        assert_eq!(sel, 0.."anh_san_pham_01".len());
+        assert_eq!(&stem[sel], "anh_san_pham_01");
+        assert_eq!(ext, ".jpg");
+
+        let (v_stem, v_sel, v_ext) = editable_stem_and_selection("LUAN GROUP — luangroup.asia copy (9x16).png", false);
+        assert_eq!(&v_stem[v_sel], "LUAN GROUP — luangroup.asia copy (9x16)");
+        assert_eq!(v_ext, ".png");
+
+        let (d_stem, d_sel, d_ext) = editable_stem_and_selection("Album.2026", true);
+        assert_eq!(&d_stem[d_sel], "Album.2026");
+        assert_eq!(d_ext, "");
+    }
 
     #[test]
     fn split_locked_ext_separates_stem_and_real_extension() {
