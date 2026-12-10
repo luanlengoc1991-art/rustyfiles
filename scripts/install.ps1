@@ -190,6 +190,9 @@ public static class RfShortcutAppId {
         Marshal.ReleaseComObject(link);
         SHChangeNotify(0x00002000, 0x0005, path, IntPtr.Zero);
     }
+    public static void NotifyAssocChanged() {
+        SHChangeNotify(0x08000000, 0x0000, null, IntPtr.Zero);
+    }
 }
 "@
     }
@@ -239,14 +242,18 @@ if ($Default) {
 if ($Media -or $Default) {
     $dlApp = Join-Path $dest "directlook.exe"
     foreach ($entry in @(
-        @{ ProgId = "DirectLook.Image"; Desc = "DirectLook Image Viewer"; Exts = $dlImageExts },
-        @{ ProgId = "DirectLook.Video"; Desc = "DirectLook Video Player"; Exts = $dlVideoExts }
+        @{ ProgId = "DirectLook.Image"; Desc = "DirectLook Image Viewer"; Icon = "%SystemRoot%\System32\imageres.dll,-72"; Exts = $dlImageExts },
+        @{ ProgId = "DirectLook.Video"; Desc = "DirectLook Video Player"; Icon = "%SystemRoot%\System32\imageres.dll,-23"; Exts = $dlVideoExts }
     )) {
         $progKey = "$classes\$($entry.ProgId)"
         New-Item -Path "$progKey\DefaultIcon" -Force | Out-Null
+        New-Item -Path "$progKey\Application" -Force | Out-Null
         New-Item -Path "$progKey\shell\open\command" -Force | Out-Null
         Set-ItemProperty -Path $progKey -Name "(default)" -Value $entry.Desc
-        Set-ItemProperty -Path "$progKey\DefaultIcon" -Name "(default)" -Value "`"$dlApp`",0"
+        New-ItemProperty -Path "$progKey\DefaultIcon" -Name "(default)" -Value $entry.Icon -PropertyType ExpandString -Force | Out-Null
+        Set-ItemProperty -Path "$progKey\Application" -Name "ApplicationName" -Value "DirectLook"
+        Set-ItemProperty -Path "$progKey\Application" -Name "ApplicationCompany" -Value "rustyfiles"
+        Set-ItemProperty -Path "$progKey\Application" -Name "ApplicationIcon" -Value "`"$dlApp`",0"
         Set-ItemProperty -Path "$progKey\shell\open\command" -Name "(default)" -Value "`"$dlApp`" `"%1`""
         foreach ($e in $entry.Exts) {
             New-Item -Path "$classes\$e\OpenWithProgids" -Force | Out-Null
@@ -265,7 +272,32 @@ if ($Media -or $Default) {
     }
     New-Item -Path "HKCU:\Software\RegisteredApplications" -Force | Out-Null
     Set-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name "DirectLook" -Value "Software\DirectLook\Capabilities"
+    [RfShortcutAppId]::NotifyAssocChanged()
     Write-Host "DirectLook registered for images and videos (Open with / Settings > Default apps > DirectLook)."
+}
+# Repair any legacy DirectLook.Image / DirectLook.Video DefaultIcon still pointing to directlook.exe,0
+$dlAppPath = Join-Path $dest "directlook.exe"
+$iconRepaired = $false
+foreach ($fix in @(
+    @{ ProgId = "DirectLook.Image"; Icon = "%SystemRoot%\System32\imageres.dll,-72"; Needle = "imageres.dll,-72" },
+    @{ ProgId = "DirectLook.Video"; Icon = "%SystemRoot%\System32\imageres.dll,-23"; Needle = "imageres.dll,-23" }
+)) {
+    $pk = "$classes\$($fix.ProgId)"
+    if (Test-Path $pk) {
+        $curIcon = (Get-ItemProperty "$pk\DefaultIcon" -ErrorAction SilentlyContinue).'(default)'
+        if (-not $curIcon -or $curIcon -notlike "*$($fix.Needle)*") {
+            New-Item -Path "$pk\DefaultIcon" -Force | Out-Null
+            New-ItemProperty -Path "$pk\DefaultIcon" -Name "(default)" -Value $fix.Icon -PropertyType ExpandString -Force | Out-Null
+            $iconRepaired = $true
+        }
+        New-Item -Path "$pk\Application" -Force | Out-Null
+        Set-ItemProperty -Path "$pk\Application" -Name "ApplicationName" -Value "DirectLook"
+        Set-ItemProperty -Path "$pk\Application" -Name "ApplicationCompany" -Value "rustyfiles"
+        Set-ItemProperty -Path "$pk\Application" -Name "ApplicationIcon" -Value "`"$dlAppPath`",0"
+    }
+}
+if ($iconRepaired) {
+    [RfShortcutAppId]::NotifyAssocChanged()
 }
 # DirectLook was stopped for the copy: start it again (Space on the desktop and in Explorer
 # needs it running; otherwise it only comes back at the next sign-in or rustyfiles launch)

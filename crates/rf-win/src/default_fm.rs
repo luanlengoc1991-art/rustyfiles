@@ -40,6 +40,65 @@ const PROGID: &str = "rustyfiles.Archive";
 /// Name under RegisteredApplications (`ms-settings:defaultapps?registeredAppUser=rustyfiles`).
 pub const APP_NAME: &str = "rustyfiles";
 
+pub const DIRECTLOOK_IMAGE_PROGID: &str = "DirectLook.Image";
+pub const DIRECTLOOK_VIDEO_PROGID: &str = "DirectLook.Video";
+/// Native Windows 11 distinct media file icons (mountain picture vs cinema filmstrip), never DirectLook's orange magnifier app icon.
+pub const DIRECTLOOK_IMAGE_ICON: &str = r"%SystemRoot%\System32\imageres.dll,-72";
+pub const DIRECTLOOK_VIDEO_ICON: &str = r"%SystemRoot%\System32\imageres.dll,-23";
+
+/// Migrates existing `DirectLook.Image` and `DirectLook.Video` ProgIDs away from the shared
+/// `"directlook.exe",0` orange magnifier app icon so image and video files display distinct
+/// Windows media icons (mountain photo vs cinema filmstrip) in browsers, dialogs, and Explorer,
+/// while keeping DirectLook's own app icon under `Application\ApplicationIcon` for Open With.
+pub fn repair_directlook_icons(classes_root: &str, directlook_exe: Option<&str>) -> bool {
+    let Ok(base) = CURRENT_USER.open(classes_root) else { return false };
+    let mut changed = false;
+    for (progid, target_icon, needle) in [
+        (DIRECTLOOK_IMAGE_PROGID, DIRECTLOOK_IMAGE_ICON, "imageres.dll,-72"),
+        (DIRECTLOOK_VIDEO_PROGID, DIRECTLOOK_VIDEO_ICON, "imageres.dll,-23"),
+    ] {
+        if base.open(progid).is_err() {
+            continue;
+        }
+        let cur_icon = base
+            .open(format!(r"{progid}\DefaultIcon"))
+            .and_then(|k| k.get_string(""))
+            .unwrap_or_default();
+        if !cur_icon.to_ascii_lowercase().contains(needle)
+            && let Ok(wbase) = CURRENT_USER.create(classes_root)
+            && let Ok(dk) = wbase.create(format!(r"{progid}\DefaultIcon"))
+            && dk.set_expand_string("", target_icon).is_ok()
+        {
+            changed = true;
+        }
+        let resolved_dl = directlook_exe
+            .map(str::to_string)
+            .or_else(|| verb_command(classes_root, &format!(r"{progid}\shell\open")).and_then(|c| program_of(&c)).map(|p| p.display().to_string()));
+        if let Some(dl) = resolved_dl {
+            let want_app_icon = format!("\"{dl}\",0");
+            let cur_app_icon = base
+                .open(format!(r"{progid}\Application"))
+                .and_then(|k| k.get_string("ApplicationIcon"))
+                .unwrap_or_default();
+            if cur_app_icon != want_app_icon
+                && let Ok(wbase) = CURRENT_USER.create(classes_root)
+                && let Ok(ak) = wbase.create(format!(r"{progid}\Application"))
+            {
+                let _ = ak.set_string("ApplicationName", "DirectLook");
+                let _ = ak.set_string("ApplicationCompany", "rustyfiles");
+                if ak.set_string("ApplicationIcon", &want_app_icon).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed && classes_root == CLASSES {
+        use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+    changed
+}
+
 /// `Software` for `Software\Classes` (tests use a scratch root).
 fn software_root(classes_root: &str) -> &str {
     classes_root.strip_suffix(r"\Classes").unwrap_or(classes_root)
@@ -402,5 +461,45 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 8); // bounded
         let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn repairs_directlook_image_and_video_progids_to_distinct_media_icons() {
+        let holder = format!(r"Software\rustyfiles-dl-icons-{}", std::process::id());
+        let root = format!(r"{holder}\Classes");
+        let _ = CURRENT_USER.remove_tree(&holder);
+
+        // When DirectLook is not registered at all, repair must not create empty ProgIDs.
+        assert!(!repair_directlook_icons(&root, None));
+        assert!(CURRENT_USER.open(format!(r"{root}\{DIRECTLOOK_IMAGE_PROGID}")).is_err());
+
+        // Simulate the broken legacy registration where both Image and Video used `"...\directlook.exe",0`.
+        let base = CURRENT_USER.create(&root).unwrap();
+        let dl_exe = r"C:\Users\Test\AppData\Local\Programs\rustyfiles\directlook.exe";
+        for prog in [DIRECTLOOK_IMAGE_PROGID, DIRECTLOOK_VIDEO_PROGID] {
+            base.create(format!(r"{prog}\DefaultIcon")).unwrap().set_string("", format!("\"{dl_exe}\",0")).unwrap();
+            base.create(format!(r"{prog}\shell\open\command")).unwrap().set_string("", format!("\"{dl_exe}\" \"%1\"")).unwrap();
+        }
+
+        assert!(repair_directlook_icons(&root, None), "legacy directlook.exe,0 DefaultIcon must be repaired");
+
+        let img_icon = CURRENT_USER.open(format!(r"{root}\{DIRECTLOOK_IMAGE_PROGID}\DefaultIcon")).unwrap().get_string("").unwrap();
+        let vid_icon = CURRENT_USER.open(format!(r"{root}\{DIRECTLOOK_VIDEO_PROGID}\DefaultIcon")).unwrap().get_string("").unwrap();
+        assert!(img_icon.to_lowercase().contains("imageres.dll,-72"), "got image icon: {img_icon}");
+        assert!(vid_icon.to_lowercase().contains("imageres.dll,-23"), "got video icon: {vid_icon}");
+        assert_ne!(img_icon, vid_icon, "Image and Video files must have distinct DefaultIcon resources");
+
+        // Open With / Default Apps keeps DirectLook's own app icon under Application\ApplicationIcon.
+        let app_icon = CURRENT_USER
+            .open(format!(r"{root}\{DIRECTLOOK_IMAGE_PROGID}\Application"))
+            .unwrap()
+            .get_string("ApplicationIcon")
+            .unwrap();
+        assert_eq!(app_icon, format!("\"{dl_exe}\",0"));
+
+        // Second call is a no-op.
+        assert!(!repair_directlook_icons(&root, None));
+
+        let _ = CURRENT_USER.remove_tree(&holder);
     }
 }

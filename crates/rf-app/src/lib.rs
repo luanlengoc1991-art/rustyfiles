@@ -702,6 +702,7 @@ pub fn main() {
     // before any shell icon/thumbnail work: see keep_gdiplus_alive (loader-lock deadlock)
     rf_win::thumbs::keep_gdiplus_alive();
     rf_win::thumbs::set_video_thumbnailer(crate::video_thumb::decode);
+    let _ = rf_win::default_fm::repair_directlook_icons(rf_win::default_fm::CLASSES, None);
     // Logs go to stderr and to rustyfiles.log in the settings folder; override the level with
     // RUST_LOG. The hybrid renderer (gpui_windows) logs its GPU/CPU switches at info level.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,gpui_windows=info,rustyfiles::start=info"))
