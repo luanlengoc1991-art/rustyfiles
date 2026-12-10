@@ -10,7 +10,8 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/luanlengoc1991-art/rustyfiles";
+const DIRECT_ASSET_NAME: &str = "rustyfiles-win-x64.zip";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -176,6 +177,184 @@ static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
 static AVAILABLE: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirectAsset {
+    version: String,
+    url: String,
+    size: u64,
+}
+
+/// Direct GitHub Release zip fallback for copies installed via `scripts/install.ps1` (`%LOCALAPPDATA%\Programs\rustyfiles`).
+static DIRECT_AVAILABLE: Mutex<Option<DirectAsset>> = Mutex::new(None);
+static DIRECT_READY_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn pick_direct_release(releases_json: &serde_json::Value, current_version: &str, include_betas: bool) -> Option<DirectAsset> {
+    let cur = version_parts(current_version)?;
+    let arr = releases_json.as_array()?;
+    let mut best: Option<((u64, u64, u64), DirectAsset)> = None;
+    for r in arr {
+        if r["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let pre = r["prerelease"].as_bool().unwrap_or(false);
+        if pre && !include_betas {
+            continue;
+        }
+        let Some(tag) = r["tag_name"].as_str() else { continue };
+        let ver = tag.trim().trim_start_matches('v').to_string();
+        if is_beta(&ver) && !include_betas {
+            continue;
+        }
+        let Some(parts) = version_parts(&ver) else { continue };
+        if parts <= cur {
+            continue;
+        }
+        let Some(assets) = r["assets"].as_array() else { continue };
+        let Some(asset) = assets.iter().find(|a| a["name"].as_str() == Some(DIRECT_ASSET_NAME)) else { continue };
+        let Some(url) = asset["browser_download_url"].as_str() else { continue };
+        let size = asset["size"].as_u64().unwrap_or(0);
+        if best.as_ref().is_none_or(|(b_parts, _)| parts > *b_parts) {
+            best = Some((parts, DirectAsset { version: ver, url: url.to_string(), size }));
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+fn github_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+        .build()
+        .into()
+}
+
+fn check_direct_release(download: bool) {
+    set(State::Checking);
+    let include_betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
+    let cur_ver = version();
+    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=10";
+    let found = within(CHECK_TIMEOUT, move || -> Result<Option<DirectAsset>, String> {
+        let agent = github_agent(Duration::from_secs(18));
+        let mut resp = agent
+            .get(&api)
+            .header("User-Agent", format!("rustyfiles/{cur_ver}"))
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| e.to_string())?;
+        if resp.status() != 200 {
+            return Err(format!("GitHub HTTP {}", resp.status()));
+        }
+        let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        Ok(pick_direct_release(&val, &cur_ver, include_betas))
+    });
+    match found {
+        Some(Ok(Some(asset))) => {
+            if !download {
+                let v = asset.version.clone();
+                *DIRECT_AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()) = Some(asset);
+                set(State::Available(v));
+                return;
+            }
+            fetch_direct(asset);
+        }
+        Some(Ok(None)) => set(State::UpToDate),
+        Some(Err(e)) => set(State::Failed(e)),
+        None => set(State::Failed("GitHub did not answer within 20 seconds; check the connection".into())),
+    }
+}
+
+fn fetch_direct(asset: DirectAsset) {
+    use std::io::{Read, Write};
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let v = asset.version.clone();
+    set(State::Downloading(v.clone(), 0));
+    let stage = std::env::temp_dir().join(format!("rustyfiles-update-{v}"));
+    let _ = std::fs::remove_dir_all(&stage);
+    if let Err(e) = std::fs::create_dir_all(&stage) {
+        set(State::Failed(e.to_string()));
+        return;
+    }
+    let zip_path = stage.join(DIRECT_ASSET_NAME);
+    let agent = github_agent(Duration::from_secs(300));
+    let mut resp = match agent.get(&asset.url).header("User-Agent", format!("rustyfiles/{}", version())).call() {
+        Ok(r) if r.status() == 200 => r,
+        Ok(r) => {
+            set(State::Failed(format!("Download HTTP {}", r.status())));
+            return;
+        }
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    let total = asset.size.max(
+        resp.headers()
+            .get("content-length")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0),
+    );
+    let mut file = match std::fs::File::create(&zip_path) {
+        Ok(f) => f,
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = [0u8; 65536];
+    let mut downloaded = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    set(State::Failed(e.to_string()));
+                    return;
+                }
+                downloaded += n as u64;
+                if total > 0 {
+                    let pct = ((downloaded.saturating_mul(95)) / total).min(95) as u8;
+                    set(State::Downloading(v.clone(), pct));
+                }
+            }
+            Err(e) => {
+                set(State::Failed(e.to_string()));
+                return;
+            }
+        }
+    }
+    drop(file);
+    set(State::Downloading(v.clone(), 97));
+    let extracted = stage.join("extracted");
+    let _ = std::fs::create_dir_all(&extracted);
+    let ok = std::process::Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_path.display().to_string().replace('\'', "''"),
+                extracted.display().to_string().replace('\'', "''")
+            ),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok || !extracted.join("rustyfiles.exe").is_file() || !extracted.join("install.ps1").is_file() {
+        set(State::Failed("Downloaded update package could not be unpacked".into()));
+        return;
+    }
+    *DIRECT_READY_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(extracted);
+    learn_importance(&v);
+    set(State::Ready(v));
+}
+
 pub fn state() -> State {
     STATE.lock().unwrap().clone().unwrap_or(State::Idle)
 }
@@ -306,7 +485,7 @@ pub fn check(download: bool) {
         return fake_check(download);
     }
     let Some(um) = manager() else {
-        set(State::NotInstalled);
+        check_direct_release(download);
         return;
     };
     if let Some(ready) = um.get_update_pending_restart() {
@@ -347,6 +526,13 @@ pub fn download_available() {
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {
         (Some(info), Some(um)) => fetch(&um, info),
+        (_, None) => {
+            if let Some(asset) = DIRECT_AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                fetch_direct(asset);
+            } else {
+                check_direct_release(true);
+            }
+        }
         _ => check(true),
     }
 }
@@ -419,6 +605,34 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
 pub fn restart_to_update() {
+    if let Some(extracted) = DIRECT_READY_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+        std::thread::sleep(Duration::from_millis(300));
+        crate::dock::control::stop_for_update();
+        let splash = crate::update_splash::launch();
+        let script = extracted.join("install.ps1");
+        match std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .arg("-Relaunch")
+            .spawn()
+        {
+            Ok(_) => {
+                rf_win::handover::GATE.leave_now();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                if let Some(mut s) = splash {
+                    let _ = s.kill();
+                }
+                set(State::Failed(e.to_string()));
+                return;
+            }
+        }
+    }
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
@@ -507,9 +721,39 @@ mod tests {
             .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
+        let body = agent.get("https://api.github.com/repos/luanlengoc1991-art/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
         println!("{} bytes", body.len());
-        assert!(body.contains("releases.win.json"));
+        assert!(body.contains("rustyfiles-win-x64.zip"));
+    }
+
+    #[test]
+    fn picks_newest_matching_direct_release_zip_for_non_velopack_installs() {
+        let feed = serde_json::json!([
+            {
+                "tag_name": "v1.3.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{ "name": "rustyfiles-win-x64.zip", "browser_download_url": "https://example.com/1.3.0-beta.zip", "size": 100 }]
+            },
+            {
+                "tag_name": "v1.2.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{ "name": "rustyfiles-win-x64.zip", "browser_download_url": "https://example.com/1.2.0.zip", "size": 200 }]
+            },
+            {
+                "tag_name": "v1.1.2",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{ "name": "rustyfiles-win-x64.zip", "browser_download_url": "https://example.com/1.1.2.zip", "size": 150 }]
+            }
+        ]);
+        let stable = super::pick_direct_release(&feed, "1.1.2", false).expect("1.2.0 is newer than 1.1.2");
+        assert_eq!(stable.version, "1.2.0");
+        assert_eq!(stable.url, "https://example.com/1.2.0.zip");
+        assert!(super::pick_direct_release(&feed, "1.2.0", false).is_none(), "already on 1.2.0");
+        let beta = super::pick_direct_release(&feed, "1.2.0", true).expect("beta switch sees 1.3.0-beta.1");
+        assert_eq!(beta.version, "1.3.0-beta.1");
     }
 
     #[test]

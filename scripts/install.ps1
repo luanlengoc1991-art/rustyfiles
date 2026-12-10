@@ -8,6 +8,8 @@
 # Uninstall: install.ps1 -Uninstall
 param(
     [switch]$NoBuild,
+    [switch]$FromGitHub,
+    [switch]$Relaunch,
     [switch]$Desktop,
     [switch]$Default,
     [switch]$Media,
@@ -26,10 +28,13 @@ function Set-Verb($key, $command) {
     Set-ItemProperty -Path $key -Name "DelegateExecute" -Value ""
 }
 $ErrorActionPreference = "Stop"
-$root = Split-Path $PSScriptRoot -Parent
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { "" }
+$root = if ($scriptDir) { Split-Path $scriptDir -Parent } else { "" }
 $dest = Join-Path $env:LOCALAPPDATA "Programs\rustyfiles"
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\rustyfiles.lnk"
 $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "rustyfiles.lnk"
+$githubZipUrl = "https://github.com/luanlengoc1991-art/rustyfiles/releases/latest/download/rustyfiles-win-x64.zip"
+$tempExtractDir = $null
 
 if ($Uninstall) {
     Get-Process rustyfiles, directlook -ErrorAction SilentlyContinue | Stop-Process
@@ -71,13 +76,27 @@ if ($Uninstall) {
     return
 }
 
-# a release zip has the programs next to this script; the source tree builds them
-$zip = (Test-Path (Join-Path $PSScriptRoot "rustyfiles.exe")) -and (Test-Path (Join-Path $PSScriptRoot "directlook.exe"))
+# a release zip has the programs next to this script; otherwise download prebuilt release from GitHub when requested or when cargo is unavailable
+$zip = $scriptDir -and (Test-Path (Join-Path $scriptDir "rustyfiles.exe")) -and (Test-Path (Join-Path $scriptDir "directlook.exe"))
+$hasCargo = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
+$localBuilt = $root -and (Test-Path (Join-Path $root "target\release\rustyfiles.exe")) -and (Test-Path (Join-Path $root "target\release\directlook.exe"))
 if ($zip) {
-    $exe = Join-Path $PSScriptRoot "rustyfiles.exe"
-    $dlExe = Join-Path $PSScriptRoot "directlook.exe"
-    $dll = Join-Path $PSScriptRoot "rustyfiles_dialog.dll"
-    $guard = Join-Path $PSScriptRoot "rustyfiles-shellguard.exe"
+    $exe = Join-Path $scriptDir "rustyfiles.exe"
+    $dlExe = Join-Path $scriptDir "directlook.exe"
+    $dll = Join-Path $scriptDir "rustyfiles_dialog.dll"
+    $guard = Join-Path $scriptDir "rustyfiles-shellguard.exe"
+} elseif ($FromGitHub -or (-not $scriptDir) -or (-not $NoBuild -and -not $hasCargo) -or ($NoBuild -and -not $localBuilt)) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $tempExtractDir = Join-Path $env:TEMP ("rustyfiles-gh-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory $tempExtractDir -Force | Out-Null
+    $zipFile = Join-Path $tempExtractDir "rustyfiles-win-x64.zip"
+    Write-Host "Downloading latest prebuilt rustyfiles from GitHub Releases..."
+    Invoke-WebRequest -Uri $githubZipUrl -OutFile $zipFile -UseBasicParsing
+    Expand-Archive -LiteralPath $zipFile -DestinationPath $tempExtractDir -Force
+    $exe = Join-Path $tempExtractDir "rustyfiles.exe"
+    $dlExe = Join-Path $tempExtractDir "directlook.exe"
+    $dll = Join-Path $tempExtractDir "rustyfiles_dialog.dll"
+    $guard = Join-Path $tempExtractDir "rustyfiles-shellguard.exe"
 } else {
     if (-not $NoBuild) {
         Push-Location $root
@@ -254,6 +273,13 @@ $autostart = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\
 if ($autostart -or ($running | Where-Object { $_.ProcessName -eq "directlook" })) {
     Start-Process -FilePath (Join-Path $dest "directlook.exe") -ArgumentList "--background"
     Write-Host "DirectLook was restarted."
+}
+if ($Relaunch -or ($running | Where-Object { $_.ProcessName -eq "rustyfiles" })) {
+    Start-Process -FilePath (Join-Path $dest "rustyfiles.exe")
+    Write-Host "rustyfiles was restarted."
+}
+if ($tempExtractDir -and (Test-Path $tempExtractDir)) {
+    Remove-Item $tempExtractDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "Installed to $dest (rustyfiles.exe and directlook.exe)."
 Write-Host "Start it from the Start menu: rustyfiles. Press Space on a file for DirectLook."
