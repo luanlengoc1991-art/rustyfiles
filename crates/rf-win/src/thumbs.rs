@@ -29,6 +29,49 @@ pub struct Bgra {
     pub data: Vec<u8>,
 }
 
+/// Optional in-process video frame decoder registered by `rf-app`, used when Windows Shell
+/// `SIIGBF_THUMBNAILONLY` cannot decode a video (e.g. AV1 `.mp4` without Store codec pack).
+pub type VideoThumbnailer = fn(&Path, u32) -> Option<Bgra>;
+
+static VIDEO_THUMBNAILER: Mutex<Option<VideoThumbnailer>> = Mutex::new(None);
+
+pub fn set_video_thumbnailer(f: VideoThumbnailer) {
+    *VIDEO_THUMBNAILER.lock() = Some(f);
+}
+
+pub fn is_video_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "mp4"
+                | "m4v"
+                | "mov"
+                | "mkv"
+                | "webm"
+                | "avi"
+                | "wmv"
+                | "flv"
+                | "mpg"
+                | "mpeg"
+                | "ts"
+                | "m2ts"
+                | "mts"
+                | "mxf"
+                | "3gp"
+                | "ogv"
+                | "vob"
+        )
+    })
+}
+
+fn video_thumbnail_fallback(path: &Path, size: u32) -> Option<Bgra> {
+    if !is_video_ext(path) {
+        return None;
+    }
+    let f = *VIDEO_THUMBNAILER.lock();
+    f.and_then(|decode| decode(path, size))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Icon,
@@ -200,12 +243,28 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
     let hbmp = match kind {
         Kind::Icon => unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? },
-        Kind::Thumbnail => unsafe {
-            factory
-                .GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
-                .or_else(|_| factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK))?
+        Kind::Thumbnail => match unsafe {
+            factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
+        } {
+            Ok(hbmp) => hbmp,
+            Err(_) => {
+                if let Some(b) = video_thumbnail_fallback(path, size) {
+                    return Ok(b);
+                }
+                unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? }
+            }
         },
-        Kind::ThumbnailOnly => unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))? },
+        Kind::ThumbnailOnly => match unsafe {
+            factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
+        } {
+            Ok(hbmp) => hbmp,
+            Err(e) => {
+                if let Some(b) = video_thumbnail_fallback(path, size) {
+                    return Ok(b);
+                }
+                return Err(e.into());
+            }
+        },
     };
     let r = hbitmap_to_bgra(hbmp);
     unsafe {
@@ -263,7 +322,7 @@ fn kept_px(size: u32, fit: Option<u32>) -> u32 {
 ///
 /// The mean is taken with the colours weighted by their alpha: a transparent pixel's colour is black, and it would darken the
 /// picture's edge otherwise.
-fn fit_to(b: Bgra, size: u32) -> Bgra {
+pub fn fit_to(b: Bgra, size: u32) -> Bgra {
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
 
     let longest = b.width.max(b.height);
@@ -307,14 +366,21 @@ pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> {
     keep_gdiplus_alive();
     ensure_com();
     let w = wide(path);
-    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
-    let sz = SIZE { cx: size as i32, cy: size as i32 };
-    let hbmp = unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) }.ok()?;
-    let r = hbitmap_to_bgra(hbmp).ok();
-    unsafe {
-        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+    if let Ok(factory) = unsafe { SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(w.as_ptr()), None) } {
+        let sz = SIZE { cx: size as i32, cy: size as i32 };
+        if let Ok(hbmp) = unsafe {
+            factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
+        } {
+            let r = hbitmap_to_bgra(hbmp).ok();
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
+            if r.is_some() {
+                return r;
+            }
+        }
     }
-    r
+    video_thumbnail_fallback(path, size)
 }
 
 fn hbitmap_to_bgra(hbmp: HBITMAP) -> anyhow::Result<Bgra> {
@@ -847,5 +913,56 @@ mod tests {
         assert!(img.data.chunks_exact(4).any(|p| p[3] > 0));
         let dir = get_image(Path::new(r"C:\Windows"), 32, Kind::Icon).unwrap();
         assert!(dir.width > 0);
+    }
+
+    #[test]
+    fn recognizes_common_video_extensions_case_insensitively() {
+        for name in ["clip.mp4", "CLIP.MP4", "movie.MKV", "reel.WebM", "cam.MOV", "stream.m2ts", "old.avi", "pro.mxf"] {
+            assert!(is_video_ext(Path::new(name)), "{name} should be recognized as video");
+        }
+        for name in ["photo.jpg", "vector.svg", "doc.pdf", "song.mp3", "archive.zip", "noext"] {
+            assert!(!is_video_ext(Path::new(name)), "{name} should not be recognized as video");
+        }
+    }
+
+    #[test]
+    fn falls_back_to_video_thumbnailer_when_shell_has_no_video_thumbnail() {
+        fn fake_green(_path: &Path, _size: u32) -> Option<Bgra> {
+            Some(Bgra {
+                width: 4,
+                height: 4,
+                data: [10u8, 220, 20, 255].repeat(16),
+            })
+        }
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                *VIDEO_THUMBNAILER.lock() = None;
+            }
+        }
+        let _guard = ResetGuard;
+        set_video_thumbnailer(fake_green);
+
+        let base = std::env::temp_dir().join(format!("rf-videothumb-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bad_mp4 = base.join("av1_without_store_codec.mp4");
+        let plain_txt = base.join("notes.txt");
+        std::fs::write(&bad_mp4, b"not-a-shell-decodable-mp4").unwrap();
+        std::fs::write(&plain_txt, b"hello").unwrap();
+
+        let thumb = get_image(&bad_mp4, 64, Kind::Thumbnail).expect("Thumbnail falls back to video decoder before icon");
+        let thumb_only = get_image(&bad_mp4, 64, Kind::ThumbnailOnly).expect("ThumbnailOnly falls back to video decoder");
+        let pic_only = picture_only(&bad_mp4, 64).expect("picture_only falls back to video decoder");
+        let txt_only = picture_only(&plain_txt, 64);
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!((thumb.width, thumb.height), (4, 4), "got file icon instead of fallback video frame");
+        assert_eq!(&thumb.data[..4], &[10, 220, 20, 255]);
+        assert_eq!((thumb_only.width, thumb_only.height), (4, 4));
+        assert_eq!((pic_only.width, pic_only.height), (4, 4));
+        assert!(txt_only.is_none(), "non-video file must not trigger video thumbnailer");
     }
 }

@@ -184,6 +184,7 @@ pub(crate) fn to_render_image_owned(b: Bgra) -> Option<Arc<RenderImage>> {
 
 impl ImageCache {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        rf_win::thumbs::set_video_thumbnailer(crate::video_thumb::decode);
         let (tx, mut rx) = mpsc::unbounded::<Response>();
         let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(4, 8)).unwrap_or(4);
         let pool = ThumbPool::new(workers, move |r| {

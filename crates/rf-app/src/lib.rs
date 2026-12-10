@@ -97,6 +97,7 @@ pub(crate) mod toolbar_layout;
 mod theme;
 mod themes;
 mod thumb_cache;
+mod video_thumb;
 mod workspace;
 
 use std::path::PathBuf;
@@ -700,6 +701,7 @@ pub fn main() {
     rf_win::shell::suppress_critical_error_dialogs();
     // before any shell icon/thumbnail work: see keep_gdiplus_alive (loader-lock deadlock)
     rf_win::thumbs::keep_gdiplus_alive();
+    rf_win::thumbs::set_video_thumbnailer(crate::video_thumb::decode);
     // Logs go to stderr and to rustyfiles.log in the settings folder; override the level with
     // RUST_LOG. The hybrid renderer (gpui_windows) logs its GPU/CPU switches at info level.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,gpui_windows=info,rustyfiles::start=info"))
