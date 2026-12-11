@@ -884,6 +884,8 @@ pub struct FolderView {
     pub(crate) focus_rename_on_draw: bool,
     /// Left-press position on an unfocused rename box so mouse-up selects the whole stem unless dragged.
     rename_click_select: Option<Point<Pixels>>,
+    /// Keep re-applying full-stem selection once the host window finishes activating (e.g. after popup context menu teardown).
+    pub(crate) rename_select_pending: bool,
     /// Shown by the Open/Save dialog: opening a file picks it instead.
     picking: bool,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
@@ -1024,6 +1026,7 @@ pub struct FolderView {
     /// Type-to-select buffer and when it was last extended.
     typeahead: (String, Instant),
     _rename_sub: Option<Subscription>,
+    pub(crate) _rename_act_sub: Option<Subscription>,
 }
 
 impl EventEmitter<FolderEvent> for FolderView {}
@@ -1183,6 +1186,7 @@ impl FolderView {
             pending_rename: false,
             focus_rename_on_draw: false,
             rename_click_select: None,
+            rename_select_pending: false,
             picking: false,
             home_press: None,
             right_press: None,
@@ -1214,6 +1218,7 @@ impl FolderView {
             multi: None,
             net_place: Default::default(),
             _rename_sub: None,
+            _rename_act_sub: None,
             drag_origin: None,
             native_menu: false,
             prepared_menu: None,
@@ -1519,6 +1524,7 @@ impl FolderView {
                         crate::text_menu::input(&inp).appearance(false).small().px_0(),
                         locked_ext,
                         false,
+                        window.is_window_active(),
                         &p,
                         cx,
                     )
@@ -1912,6 +1918,8 @@ impl FolderView {
         self.overlay_soon = None;
         self.renaming = None;
         self._rename_sub = None;
+        self._rename_act_sub = None;
+        self.rename_select_pending = false;
         self.renamed = None;
         self.load_inner(false, cx);
         self.start_watch(cx);
@@ -2933,6 +2941,8 @@ impl FolderView {
                 None => {
                     self.renaming = None;
                     self._rename_sub = None;
+                    self._rename_act_sub = None;
+                    self.rename_select_pending = false;
                 }
             }
         }
@@ -4217,6 +4227,7 @@ impl FolderView {
                     crate::text_menu::input(&inp).appearance(false).small().px_0().text_xs().text_center(),
                     locked_ext,
                     true,
+                    window.is_window_active(),
                     &p,
                     cx,
                 )
@@ -4294,6 +4305,7 @@ impl FolderView {
                     crate::text_menu::input(&inp).appearance(false).small().px_0(),
                     locked_ext,
                     false,
+                    window.is_window_active(),
                     &p,
                     cx,
                 ),
@@ -5507,6 +5519,8 @@ impl FolderView {
         if r.is_none() {
             self.focus_rename_on_draw = false;
             self.rename_click_select = None;
+            self.rename_select_pending = false;
+            self._rename_act_sub = None;
         }
         self.renaming = r;
         self._rename_sub = sub;
@@ -5518,6 +5532,7 @@ impl FolderView {
         input_el: impl IntoElement,
         locked_ext: String,
         tight_ext_pad: bool,
+        window_active: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -5526,8 +5541,17 @@ impl FolderView {
         let input_up = inp.clone();
         let input_ext = inp.clone();
         let text_secondary = p.text_secondary;
+        let inactive_stem_selected = !window_active && {
+            let s = inp.read(cx);
+            let len = s.value().len();
+            len > 0 && s.selected_range() == (0..len)
+        };
+        let inactive_sel_bg = p.accent.opacity(if p.dark { 0.55 } else { 0.32 });
         box_div
-            .capture_key_down(cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input_key, ev, cx)))
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                this.rename_select_pending = false;
+                crate::rtl::handle_key_down(&input_key, ev, cx);
+            }))
             .rounded(px(4.))
             .bg(p.card_bg)
             .border_1()
@@ -5538,8 +5562,13 @@ impl FolderView {
             .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 if this.multi.is_some() && ev.button == MouseButton::Right {
                     cx.stop_propagation();
-                } else if ev.button == MouseButton::Left && this.multi.is_none() && !input_down.read(cx).focus_handle(cx).is_focused(window) {
-                    this.rename_click_select = Some(ev.position);
+                } else if ev.button == MouseButton::Left {
+                    let input_focused = input_down.read(cx).focus_handle(cx).is_focused(window);
+                    if crate::ops::rename_click_reselects_stem(this.multi.is_some(), input_focused, window.is_window_active()) {
+                        this.rename_click_select = Some(ev.position);
+                    } else {
+                        this.rename_select_pending = false;
+                    }
                 }
             }))
             .capture_any_mouse_up(cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
@@ -5551,14 +5580,10 @@ impl FolderView {
                         let dx = f32::from(ev.position.x - pos.x);
                         let dy = f32::from(ev.position.y - pos.y);
                         if dx.hypot(dy) < 5.0 {
+                            this.rename_select_pending = false;
                             let target = input_up.clone();
                             cx.on_next_frame(window, move |_, window, cx| {
-                                target.update(cx, |s, cx| {
-                                    s.focus(window, cx);
-                                    s.select_all(window, cx);
-                                    let len = s.value().len();
-                                    s.set_selected_range(0..len, cx);
-                                });
+                                crate::ops::activate_and_select_stem(&target, false, window, cx);
                             });
                         }
                     }
@@ -5566,7 +5591,13 @@ impl FolderView {
             }))
             // a press anywhere else applies the new name, as in Explorer (issue 180)
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-            .child(div().flex_1().min_w_0().child(input_el))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(inactive_stem_selected, |d| d.rounded(px(2.)).bg(inactive_sel_bg))
+                    .child(input_el),
+            )
             .when(!locked_ext.is_empty(), |d| {
                 d.child(
                     div()
@@ -5575,15 +5606,11 @@ impl FolderView {
                         .text_xs()
                         .text_color(text_secondary)
                         .cursor_text()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            input_ext.update(cx, |s, cx| {
-                                s.focus(window, cx);
-                                s.select_all(window, cx);
-                                let len = s.value().len();
-                                s.set_selected_range(0..len, cx);
-                            });
-                        })
+                            this.rename_select_pending = false;
+                            crate::ops::activate_and_select_stem(&input_ext, false, window, cx);
+                        }))
                         .child(locked_ext),
                 )
             })
@@ -6784,6 +6811,7 @@ impl FolderView {
                         crate::text_menu::input(&inp).appearance(false).small().px_0(),
                         locked_ext,
                         false,
+                        window.is_window_active(),
                         &p,
                         cx,
                     )
@@ -8556,21 +8584,15 @@ impl Render for FolderView {
             self.begin_rename(window, cx);
         }
         if std::mem::take(&mut self.focus_rename_on_draw) {
-            // Focus and select 100% of the editable stem on the next frame right after this render
-            // mounts the rename Input into GPUI's dispatch tree.
+            // Focus, ensure active window foreground state, and select 100% of the editable stem
+            // on the next frame right after this render mounts the rename Input into GPUI's dispatch tree.
             cx.on_next_frame(window, |this, window, cx| {
                 let multi = this.multi.is_some();
                 if let Some((_, inp)) = this.renaming.clone() {
-                    inp.update(cx, |s, cx| {
-                        let len = s.value().len();
-                        s.focus(window, cx);
-                        if multi {
-                            s.set_selected_range(len..len, cx);
-                        } else {
-                            s.select_all(window, cx);
-                            s.set_selected_range(0..len, cx);
-                        }
-                    });
+                    crate::ops::activate_and_select_stem(&inp, multi, window, cx);
+                    if window.is_window_active() {
+                        this.rename_select_pending = false;
+                    }
                 }
             });
         }

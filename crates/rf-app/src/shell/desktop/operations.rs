@@ -389,11 +389,8 @@ impl DesktopView {
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
             _ => {}
         });
-        input.update(cx, |s, cx| {
-            s.focus(window, cx);
-            s.select_all(window, cx);
-            s.set_selected_range(0..select_to, cx);
-        });
+        let _ = select_to;
+        crate::ops::activate_and_select_stem(&input, false, window, cx);
         self.renaming = Some(Renaming { id: id.clone(), input, old: it.name, is_dir: it.is_dir, hidden_ext });
         self.rename_sub = Some(sub);
         self.focus_rename_on_draw = true;

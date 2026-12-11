@@ -114,11 +114,11 @@ impl FolderView {
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_multi_rename(window, cx),
             _ => {}
         });
-        input.update(cx, |s, cx| {
+        let _ = at;
+        input.update(cx, |s, _| {
             s.set_context_menu_enabled(false);
-            s.focus(window, cx);
-            s.set_selected_range(at..at, cx);
         });
+        crate::ops::activate_and_select_stem(&input, true, window, cx);
         self.set_renaming(Some((lead, input)), Some(sub));
         self.focus_rename_on_draw = true;
         self.multi = Some(Multi { lead, items, before: lead_text, tokens: false });

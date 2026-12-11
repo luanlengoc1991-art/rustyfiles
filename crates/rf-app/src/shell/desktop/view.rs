@@ -1102,12 +1102,7 @@ impl Render for DesktopView {
         if std::mem::take(&mut self.focus_rename_on_draw) {
             cx.on_next_frame(window, |this, window, cx| {
                 if let Some(r) = &this.renaming {
-                    r.input.update(cx, |s, cx| {
-                        let len = s.value().len();
-                        s.focus(window, cx);
-                        s.select_all(window, cx);
-                        s.set_selected_range(0..len, cx);
-                    });
+                    crate::ops::activate_and_select_stem(&r.input, false, window, cx);
                 }
             });
         }

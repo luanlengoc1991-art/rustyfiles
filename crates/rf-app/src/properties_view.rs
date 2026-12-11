@@ -2215,7 +2215,13 @@ impl Render for PropsView {
                     .border_1()
                     .border_color(p.border)
                     .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        if ev.button == MouseButton::Left && !input_down.read(cx).focus_handle(cx).is_focused(window) {
+                        if ev.button == MouseButton::Left
+                            && crate::ops::rename_click_reselects_stem(
+                                false,
+                                input_down.read(cx).focus_handle(cx).is_focused(window),
+                                window.is_window_active(),
+                            )
+                        {
                             this.name_click_select = Some(ev.position);
                         }
                     }))
@@ -2227,12 +2233,7 @@ impl Render for PropsView {
                                 if dx.hypot(dy) < 5.0 {
                                     let target = input_up.clone();
                                     cx.on_next_frame(window, move |_, window, cx| {
-                                        target.update(cx, |s, cx| {
-                                            s.focus(window, cx);
-                                            s.select_all(window, cx);
-                                            let len = s.value().len();
-                                            s.set_selected_range(0..len, cx);
-                                        });
+                                        crate::ops::activate_and_select_stem(&target, false, window, cx);
                                     });
                                 }
                             }
@@ -2249,12 +2250,7 @@ impl Render for PropsView {
                                 .cursor_text()
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cx.stop_propagation();
-                                    input_ext.update(cx, |s, cx| {
-                                        s.focus(window, cx);
-                                        s.select_all(window, cx);
-                                        let len = s.value().len();
-                                        s.set_selected_range(0..len, cx);
-                                    });
+                                    crate::ops::activate_and_select_stem(&input_ext, false, window, cx);
                                 })
                                 .child(locked_ext),
                         )

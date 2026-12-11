@@ -274,12 +274,39 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
         .ok();
 }
 
-pub(crate) fn rename_click_reselects_stem(_multi: bool, _input_focused: bool, _window_active: bool) -> bool {
-    false
+pub(crate) fn rename_click_reselects_stem(multi: bool, input_focused: bool, window_active: bool) -> bool {
+    !multi && (!input_focused || !window_active)
 }
 
-pub(crate) fn rename_activation_reselects_stem(_pending: bool, _multi: bool, _window_active: bool) -> bool {
-    false
+pub(crate) fn rename_activation_reselects_stem(pending: bool, multi: bool, window_active: bool) -> bool {
+    pending && !multi && window_active
+}
+
+/// Ensures the host window holds Win32 foreground/active keyboard focus and selects 100% of the
+/// editable stem inside `input` (excluding the locked file extension).
+pub(crate) fn activate_and_select_stem(
+    input: &Entity<InputState>,
+    multi: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !window.is_window_active() {
+        window.activate_window();
+        let hwnd = crate::look::window::hwnd_of(window);
+        if hwnd != 0 {
+            rf_win::window::bring_to_front(hwnd);
+        }
+    }
+    input.update(cx, |s, cx| {
+        let len = s.value().len();
+        s.focus(window, cx);
+        if multi {
+            s.set_selected_range(len..len, cx);
+        } else {
+            s.select_all(window, cx);
+        }
+    });
+    window.refresh();
 }
 
 impl FolderView {
@@ -943,17 +970,25 @@ impl FolderView {
             s
         });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => this.rename_select_pending = false,
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
             // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
             _ => {}
         });
-        input.update(cx, |s, cx| {
-            s.focus(window, cx);
-            s.select_all(window, cx);
-            s.set_selected_range(sel_range, cx);
+        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if rename_activation_reselects_stem(this.rename_select_pending, this.multi.is_some(), window.is_window_active()) {
+                this.rename_select_pending = false;
+                if let Some((_, inp)) = this.renaming.clone() {
+                    activate_and_select_stem(&inp, false, window, cx);
+                }
+            }
         });
+        activate_and_select_stem(&input, false, window, cx);
+        let _ = sel_range;
         self.set_renaming(Some((ei, input)), Some(sub));
+        self.rename_select_pending = true;
+        self._rename_act_sub = Some(act_sub);
         self.focus_rename_on_draw = true;
         cx.notify();
     }

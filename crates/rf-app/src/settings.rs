@@ -2226,7 +2226,7 @@ pub fn apply_component_theme(cx: &mut App) {
     Theme::update(cx, |t| {
         let dark = t.mode.is_dark();
         let p = if dark { crate::theme::Palette::dark() } else { crate::theme::Palette::light() };
-        t.selection = p.accent.opacity(if dark { 0.45 } else { 0.32 });
+        t.selection = p.accent.opacity(if dark { 0.68 } else { 0.38 });
     });
     // the chosen font, else Windows 11's own typeface (optical sizes) when present
     let explorer_font = {

@@ -587,6 +587,7 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
         let _ = main.update(cx, |_, window, cx| {
+            window.activate_window();
             if let Some(f) = &restore {
                 window.focus(f, cx);
             }
@@ -599,9 +600,14 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
             cx.defer(move |cx| {
                 let now: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
                 if should_reactivate_menu_owner(host(cx).is_some(), &before, &now) {
-                    let hwnd = main.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
+                    let hwnd = main
+                        .update(cx, |_, window, _| {
+                            window.activate_window();
+                            crate::look::window::hwnd_of(window)
+                        })
+                        .unwrap_or(0);
                     if hwnd != 0 {
-                        cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
+                        rf_win::window::bring_to_front(hwnd);
                     }
                 }
             });
