@@ -3482,6 +3482,12 @@ impl Workspace {
         if !root && cx.global::<crate::settings::Settings>().menu.tags && !cx.global::<crate::tags::Tags>().0.defs.is_empty() {
             items.push(Item::sub(t!("Etiketler"), MenuIcon::Lucide(L::Tag), crate::tags::menu_items(std::slice::from_ref(&path), cx)));
         }
+        if !root && cx.global::<crate::settings::Settings>().menu.rename {
+            items.push(
+                Item::action(t!("Yeniden adlandır"), MenuIcon::Lucide(L::TextCursorInput), with(|ws, p, w, cx| ws.rename_place(p, w, cx)))
+                    .hint(crate::keymap_editor::menu_keys("F2", cx)),
+            );
+        }
         items.extend([
             Item::action(t!("Yolu kopyala"), MenuIcon::Lucide(L::ClipboardCopy), with(|_, p, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()))

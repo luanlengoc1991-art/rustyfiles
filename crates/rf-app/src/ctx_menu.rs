@@ -444,6 +444,23 @@ impl FolderView {
             })));
         }
         v.push(Item::Separator);
+        let in_place_multi = cx.global::<crate::settings::Settings>().rename_several_in_place;
+        match outer_rename_row(mp.rename, items.len(), in_place_multi, self.is_search(), in_archive) {
+            OuterRenameRow::Inline => {
+                v.push(
+                    Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(me, |v, w, cx| v.rename_selection(w, cx)))
+                        .hint(crate::keymap_editor::menu_keys("F2", cx)),
+                );
+            }
+            OuterRenameRow::Bulk => {
+                let b = items.to_vec();
+                v.push(
+                    Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone()))))
+                        .hint(crate::keymap_editor::menu_keys("F2", cx)),
+                );
+            }
+            OuterRenameRow::None => {}
+        }
         if mp.copy_path {
             // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
             // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
@@ -696,10 +713,6 @@ impl FolderView {
         if !in_archive && crate::ferry::running(cx) {
             v.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
         }
-        if items.len() > 1 && !self.is_search() && !in_archive {
-            let b = items.to_vec();
-            v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
-        }
         if self.dual && !in_archive {
             let (c, m) = (items.to_vec(), items.to_vec());
             v.push(
@@ -825,11 +838,16 @@ impl FolderView {
         Menu { quick: self.quick_clipboard(me, false), items: v }
     }
 
-    /// F2 from the menu: bulk rename for several items, inline for one.
+    /// F2 from the menu: inline rename for one item (or several when `rename_several_in_place` is on), bulk rename otherwise.
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // (Home's recent item has no row to rename in: the rename dialog)
-        if self.selection_paths().len() > 1 || self.home_target().is_some() {
+        if self.home_target().is_some() {
             cx.emit(FolderEvent::BulkRename(self.selection_paths()));
+        } else if self.selection_paths().len() > 1 {
+            let in_place = cx.global::<crate::settings::Settings>().rename_several_in_place;
+            if !(in_place && self.renaming.is_none() && self.begin_multi_rename(window, cx)) {
+                cx.emit(FolderEvent::BulkRename(self.selection_paths()));
+            }
         } else {
             self.begin_rename(window, cx);
         }
@@ -1681,12 +1699,38 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefer_classic: bool) -
     Pending::Ready(Rc::new(items))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterRenameRow {
+    None,
+    Inline,
+    Bulk,
+}
+
+/// Decides which Rename row appears directly at the top level of the right-click menu (without Shift).
+fn outer_rename_row(show_rename: bool, item_count: usize, in_place_multi: bool, is_search: bool, in_archive: bool) -> OuterRenameRow {
+    if !show_rename || item_count == 0 {
+        return OuterRenameRow::None;
+    }
+    if item_count == 1 {
+        return OuterRenameRow::Inline;
+    }
+    if is_search || in_archive {
+        return OuterRenameRow::None;
+    }
+    if in_place_multi {
+        OuterRenameRow::Inline
+    } else {
+        OuterRenameRow::Bulk
+    }
+}
+
 /// Explorer's access keys on our own rows (Discussion 721: "delete with D, new with W"), the letters of Windows' English menu, which
 /// Chinese, Japanese and Korean Windows show in brackets too; a row that already has one (from Windows' own menu) keeps it.
 fn own_access_keys(items: &mut [Item]) {
-    let table: [(&str, char); 13] = [
+    let table: [(&str, char); 14] = [
         (t!("Aç"), 'o'),
         (t!("Yeni"), 'w'),
+        (t!("Yeniden adlandır"), 'm'),
         (t!("Gönder"), 'n'),
         (t!("Kısayol oluştur"), 's'),
         (t!("Kısayol yapıştır"), 's'),
@@ -2293,7 +2337,7 @@ mod more_tests {
 
 #[cfg(test)]
 mod access_key_tests {
-    use super::own_access_keys;
+    use super::{OuterRenameRow, outer_rename_row, own_access_keys};
     use crate::fluent_menu::{Item, MenuIcon};
 
     #[test]
@@ -2301,12 +2345,25 @@ mod access_key_tests {
         let mut items = vec![
             Item::action(crate::t!("Aç"), MenuIcon::None, |_, _| {}),
             Item::sub(crate::t!("Yeni"), MenuIcon::None, vec![]),
+            Item::action(crate::t!("Yeniden adlandır"), MenuIcon::None, |_, _| {}),
             Item::action(format!("{}: Silme", crate::t!("Geri al")), MenuIcon::None, |_, _| {}),
             Item::action(crate::t!("Özellikler"), MenuIcon::None, |_, _| {}).mnemonic(Some('x')),
             Item::action("Edit with Notepad++", MenuIcon::None, |_, _| {}),
         ];
         own_access_keys(&mut items);
         let keys: Vec<Option<char>> = items.iter().map(|i| i.mnemonic_char()).collect();
-        assert_eq!(keys, [Some('o'), Some('w'), Some('u'), Some('x'), None]);
+        assert_eq!(keys, [Some('o'), Some('w'), Some('m'), Some('u'), Some('x'), None]);
+    }
+
+    #[test]
+    fn outer_menu_offers_rename_directly_without_shift() {
+        assert_eq!(outer_rename_row(true, 1, false, false, false), OuterRenameRow::Inline);
+        assert_eq!(outer_rename_row(true, 1, false, true, false), OuterRenameRow::Inline);
+        assert_eq!(outer_rename_row(true, 1, false, false, true), OuterRenameRow::Inline);
+        assert_eq!(outer_rename_row(true, 3, false, false, false), OuterRenameRow::Bulk);
+        assert_eq!(outer_rename_row(true, 3, true, false, false), OuterRenameRow::Inline);
+        assert_eq!(outer_rename_row(true, 3, false, true, false), OuterRenameRow::None);
+        assert_eq!(outer_rename_row(false, 1, false, false, false), OuterRenameRow::None);
+        assert_eq!(outer_rename_row(true, 0, false, false, false), OuterRenameRow::None);
     }
 }

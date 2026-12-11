@@ -47,6 +47,8 @@ pub enum ItemCmd {
     CreateShortcut,
     /// Empty the Recycle Bin (Windows asks first).
     EmptyBin,
+    /// Inline rename directly in the outer menu (one user-owned item).
+    Rename,
     CopyPath,
     Properties,
 }
@@ -80,6 +82,7 @@ pub const fn virtual_has_properties(k: VirtualKind) -> bool {
 pub fn item_menu(sel: &[Kind], ctx: ItemCtx) -> Vec<Row<ItemCmd>> {
     use ItemCmd::*;
     let files = !sel.is_empty() && sel.iter().all(|k| !k.is_virtual());
+    let own = !sel.is_empty() && sel.iter().all(|k| matches!(k, Kind::File { origin: Origin::User, .. }));
     let single = sel.len() == 1;
     let one_virtual = match sel {
         [Kind::Virtual(k)] => Some(*k),
@@ -97,6 +100,9 @@ pub fn item_menu(sel: &[Kind], ctx: ItemCtx) -> Vec<Row<ItemCmd>> {
         open.push(Row::Cmd(EmptyBin, ctx.bin_full && !ctx.read_only && !ctx.bin_locked));
     }
     let mut info = Vec::new();
+    if single && own {
+        info.push(Row::Cmd(Rename, !ctx.read_only));
+    }
     if files {
         info.push(Row::Cmd(CopyPath, true));
     }
@@ -303,7 +309,7 @@ mod tests {
     const RW: ItemCtx = ItemCtx { read_only: false, bin_full: true, bin_locked: false };
 
     #[test]
-    fn a_file_has_open_open_with_shortcut_path_and_properties() {
+    fn a_file_has_open_open_with_shortcut_rename_path_and_properties() {
         let m = item_menu(&[file()], RW);
         assert_eq!(
             m,
@@ -312,6 +318,7 @@ mod tests {
                 Row::Cmd(OpenWith, true),
                 Row::Cmd(CreateShortcut, true),
                 Row::Sep,
+                Row::Cmd(Rename, true),
                 Row::Cmd(CopyPath, true),
                 Row::Cmd(Properties, true),
                 Row::Sep,
@@ -322,9 +329,12 @@ mod tests {
 
     #[test]
     fn a_folder_or_several_items_have_no_open_with_but_may_get_a_shortcut() {
-        assert!(!cmds(&item_menu(&[dir()], RW)).iter().any(|(c, _)| *c == OpenWith));
+        let one_dir = cmds(&item_menu(&[dir()], RW));
+        assert!(!one_dir.iter().any(|(c, _)| *c == OpenWith));
+        assert!(one_dir.contains(&(Rename, true)), "a single user folder offers Rename directly");
         let two = cmds(&item_menu(&[file(), file()], RW));
         assert!(!two.iter().any(|(c, _)| *c == OpenWith), "Open with is for one file");
+        assert!(!two.iter().any(|(c, _)| *c == Rename), "Desktop inline rename is for one item");
         assert!(two.contains(&(CreateShortcut, true)));
         assert!(two.contains(&(Properties, true)));
     }
@@ -333,12 +343,15 @@ mod tests {
     fn the_read_only_preview_makes_no_shortcut_but_still_opens_and_shows_properties() {
         let m = cmds(&item_menu(&[file()], ItemCtx { read_only: true, bin_full: false, bin_locked: false }));
         assert!(m.contains(&(CreateShortcut, false)));
+        assert!(m.contains(&(Rename, false)));
         assert!(m.contains(&(Open, true)) && m.contains(&(Properties, true)));
     }
 
     #[test]
     fn an_item_of_the_public_desktop_gets_a_shortcut_on_our_own_desktop() {
-        assert!(cmds(&item_menu(&[public()], RW)).contains(&(CreateShortcut, true)));
+        let m = cmds(&item_menu(&[public()], RW));
+        assert!(m.contains(&(CreateShortcut, true)));
+        assert!(!m.iter().any(|(c, _)| *c == Rename), "Public Desktop items are not renamed");
     }
 
     #[test]

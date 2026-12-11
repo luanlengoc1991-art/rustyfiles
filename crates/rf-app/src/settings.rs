@@ -519,6 +519,8 @@ pub struct MenuPrefs {
     pub prepare_on_hover: bool,
     /// Show the "Open" item in the context menu.
     pub open: bool,
+    /// Show the "Rename" item directly as a row in the outer context menu (without Shift).
+    pub rename: bool,
     /// Show the "Properties" item in the context menu.
     pub properties: bool,
     /// Show the "Refresh" item in the context menu.
@@ -550,6 +552,7 @@ impl Default for MenuPrefs {
             home_recent_own_menu: false,
             prepare_on_hover: false,
             open: true,
+            rename: true,
             properties: true,
             refresh: true,
             show_hidden: true,
@@ -2440,6 +2443,7 @@ show_hidden = true").unwrap();
         use crate::settings::MenuPrefs;
         let prefs = MenuPrefs::default();
         assert!(prefs.open, "Open should be visible by default");
+        assert!(prefs.rename, "Rename should be visible directly in the outer right-click menu by default");
         assert!(prefs.properties, "Properties should be visible by default");
         assert!(prefs.refresh, "Refresh should be visible by default");
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
