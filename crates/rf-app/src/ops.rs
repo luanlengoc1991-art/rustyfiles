@@ -274,6 +274,14 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
         .ok();
 }
 
+pub(crate) fn rename_click_reselects_stem(_multi: bool, _input_focused: bool, _window_active: bool) -> bool {
+    false
+}
+
+pub(crate) fn rename_activation_reselects_stem(_pending: bool, _multi: bool, _window_active: bool) -> bool {
+    false
+}
+
 impl FolderView {
     pub fn current_dir(&self) -> Option<PathBuf> {
         if let rf_core::Location::Library { file, .. } = self.location() {
@@ -1881,7 +1889,10 @@ pub(crate) fn editable_stem_and_selection(name: &str, is_dir: bool) -> (String, 
 
 #[cfg(test)]
 mod locked_rename_tests {
-    use super::{editable_stem_and_selection, finish_locked_rename, split_locked_ext};
+    use super::{
+        editable_stem_and_selection, finish_locked_rename, rename_activation_reselects_stem,
+        rename_click_reselects_stem, split_locked_ext,
+    };
 
     #[test]
     fn editable_stem_selects_entire_name_excluding_image_or_file_extension() {
@@ -1951,5 +1962,23 @@ mod locked_rename_tests {
             "an extensionless file can still be given an extension"
         );
         assert_eq!(finish_locked_rename("Folder.2026", true, "Folder 2027"), "Folder 2027");
+    }
+
+    #[test]
+    fn inactive_window_click_and_activation_preserve_full_stem_selection() {
+        // Unfocused input in an active window -> single click re-selects 100% of stem.
+        assert!(rename_click_reselects_stem(false, false, true));
+        // Focused input handle inside an INACTIVE window (e.g. right after popup menu closes) -> click must ALSO re-select 100% of stem!
+        assert!(rename_click_reselects_stem(false, true, false));
+        // Already focused AND active window -> normal click positions caret where user wants to edit.
+        assert!(!rename_click_reselects_stem(false, true, true));
+        // Multi-rename mode keeps its own caret behavior.
+        assert!(!rename_click_reselects_stem(true, false, false));
+
+        // When OS window activation lands asynchronously after clicking Rename in a context menu, re-select 100% of stem.
+        assert!(rename_activation_reselects_stem(true, false, true));
+        assert!(!rename_activation_reselects_stem(true, false, false));
+        assert!(!rename_activation_reselects_stem(false, false, true));
+        assert!(!rename_activation_reselects_stem(true, true, true));
     }
 }
