@@ -306,6 +306,8 @@ if ($iconRepaired) {
 # Install silent background auto-updater (at Windows sign-in + hourly Scheduled Task, zero admin rights, zero console flash)
 $updaterSrc = if ($scriptDir -and (Test-Path (Join-Path $scriptDir "auto-update.ps1"))) {
     Join-Path $scriptDir "auto-update.ps1"
+} elseif ($tempExtractDir -and (Test-Path (Join-Path $tempExtractDir "auto-update.ps1"))) {
+    Join-Path $tempExtractDir "auto-update.ps1"
 } elseif ($root -and (Test-Path (Join-Path $root "scripts\auto-update.ps1"))) {
     Join-Path $root "scripts\auto-update.ps1"
 } else { $null }
