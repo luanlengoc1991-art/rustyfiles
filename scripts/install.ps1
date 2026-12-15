@@ -10,6 +10,8 @@ param(
     [switch]$NoBuild,
     [switch]$FromGitHub,
     [switch]$Relaunch,
+    [string]$OpenArg = "",
+    [switch]$SilentBackground,
     [switch]$Desktop,
     [switch]$Default,
     [switch]$Media,
@@ -39,6 +41,8 @@ $tempExtractDir = $null
 if ($Uninstall) {
     Get-Process rustyfiles, directlook -ErrorAction SilentlyContinue | Stop-Process
     Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DirectLook" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "RustyFilesAutoUpdate" -ErrorAction SilentlyContinue
+    try { $null = & schtasks.exe /Delete /TN "RustyFilesAutoUpdate" /F 2>$null } catch {}
     # default file manager: only our own overrides (folders must keep opening after uninstall)
     $open = (Get-ItemProperty "$classes\Folder\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
     if ($open -like "*rustyfiles*") { $fmKeys | ForEach-Object { Remove-Item $_ -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -299,6 +303,28 @@ foreach ($fix in @(
 if ($iconRepaired) {
     [RfShortcutAppId]::NotifyAssocChanged()
 }
+# Install silent background auto-updater (at Windows sign-in + hourly Scheduled Task, zero admin rights, zero console flash)
+$updaterSrc = if ($scriptDir -and (Test-Path (Join-Path $scriptDir "auto-update.ps1"))) {
+    Join-Path $scriptDir "auto-update.ps1"
+} elseif ($root -and (Test-Path (Join-Path $root "scripts\auto-update.ps1"))) {
+    Join-Path $root "scripts\auto-update.ps1"
+} else { $null }
+if ($updaterSrc) {
+    $updaterDest = Join-Path $dest "auto-update.ps1"
+    if ($updaterSrc -ne $updaterDest) {
+        Copy-Item $updaterSrc $updaterDest -Force -ErrorAction SilentlyContinue
+    }
+    $vbsDest = Join-Path $dest "auto-update.vbs"
+    $vbsContent = 'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, "\")) & "auto-update.ps1""", 0, False'
+    Set-Content -LiteralPath $vbsDest -Value $vbsContent -Encoding ASCII -Force -ErrorAction SilentlyContinue
+    $wscriptCmd = "wscript.exe //B //Nologo `"$vbsDest`""
+    New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Force | Out-Null
+    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "RustyFilesAutoUpdate" -Value $wscriptCmd -ErrorAction SilentlyContinue
+    try {
+        $null = & schtasks.exe /Create /F /SC HOURLY /MO 1 /TN "RustyFilesAutoUpdate" /TR $wscriptCmd 2>$null
+    } catch {}
+}
+
 # DirectLook was stopped for the copy: start it again (Space on the desktop and in Explorer
 # needs it running; otherwise it only comes back at the next sign-in or rustyfiles launch)
 $autostart = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue).DirectLook
@@ -306,9 +332,15 @@ if ($autostart -or ($running | Where-Object { $_.ProcessName -eq "directlook" })
     Start-Process -FilePath (Join-Path $dest "directlook.exe") -ArgumentList "--background"
     Write-Host "DirectLook was restarted."
 }
-if ($Relaunch -or ($running | Where-Object { $_.ProcessName -eq "rustyfiles" })) {
-    Start-Process -FilePath (Join-Path $dest "rustyfiles.exe")
+if ($Relaunch -or (-not $SilentBackground -and ($running | Where-Object { $_.ProcessName -eq "rustyfiles" }))) {
+    if ($OpenArg) {
+        Start-Process -FilePath (Join-Path $dest "rustyfiles.exe") -ArgumentList @($OpenArg)
+    } else {
+        Start-Process -FilePath (Join-Path $dest "rustyfiles.exe")
+    }
     Write-Host "rustyfiles was restarted."
+} elseif ($SilentBackground -and ($running | Where-Object { $_.ProcessName -eq "rustyfiles" })) {
+    Start-Process -FilePath (Join-Path $dest "rustyfiles.exe") -ArgumentList "--background"
 }
 if ($tempExtractDir -and (Test-Path $tempExtractDir)) {
     Remove-Item $tempExtractDir -Recurse -Force -ErrorAction SilentlyContinue

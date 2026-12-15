@@ -520,6 +520,58 @@ pub fn any_main_window(cx: &App) -> bool {
         .is_some_and(|g| g.0.iter().any(|(h, ws)| ws.upgrade().is_some() && open.iter().any(|w| w.window_id() == h.window_id())))
 }
 
+/// Whether the user or a background file transfer is actively busy right now, so an automatic self-update waits a few seconds.
+pub fn is_busy_for_auto_update(cx: &App) -> bool {
+    if crate::fluent_menu::is_open(cx) || crate::prompt::is_open(cx) {
+        return true;
+    }
+    if cx.try_global::<crate::status_center::OpsGlobal>().is_some_and(|g| g.0.read(cx).running() > 0) {
+        return true;
+    }
+    let open = cx.windows();
+    let Some(all) = cx.try_global::<OpenWorkspaces>() else { return false };
+    for (h, ws) in &all.0 {
+        let Some(ws) = ws.upgrade() else { continue };
+        if !open.iter().any(|w| w.window_id() == h.window_id()) {
+            continue;
+        }
+        let ws = ws.read(cx);
+        if ws.picker.is_some()
+            || ws.bulk.is_some()
+            || ws.palette.is_some()
+            || ws.editing_address
+            || ws.bookmark_rename.is_some()
+            || ws.quick_look.is_some()
+        {
+            return true;
+        }
+        for t in &ws.tabs {
+            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
+                if v.read(cx).renaming.is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Saves open tabs, split panes, and placement for every open main window right before an automatic self-update restart.
+pub fn save_sessions_for_update(cx: &mut App) {
+    let open = cx.windows();
+    let pairs: Vec<(AnyWindowHandle, WeakEntity<Workspace>)> = cx
+        .try_global::<OpenWorkspaces>()
+        .map(|g| g.0.iter().filter(|(h, ws)| ws.upgrade().is_some() && open.iter().any(|w| w.window_id() == h.window_id())).cloned().collect())
+        .unwrap_or_default();
+    for (handle, weak) in pairs {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(ws) = weak.upgrade() {
+                ws.update(cx, |ws, cx| ws.save_session(window, cx));
+            }
+        });
+    }
+}
+
 /// A second launch's message that asks for a file to be shown selected in its folder
 /// (`rustyfiles /select,<file>`, like Explorer).
 pub const SELECT_PREFIX: &str = "\u{1}select:";

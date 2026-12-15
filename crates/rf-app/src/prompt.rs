@@ -97,6 +97,10 @@ pub struct Rich {
 struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
 impl Global for Host {}
 
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.0.is_some())
+}
+
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
 pub fn show(
     title: impl Into<SharedString>,

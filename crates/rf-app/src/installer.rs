@@ -32,11 +32,22 @@ pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
     }
 }
 
-/// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
+/// First thing in `main`: applies any staged direct update (or Velopack's install / update / uninstall hooks) and exits.
 pub fn startup() {
     let first = std::env::args().nth(1);
+    let can_apply = applies_update_at_start(first.as_deref());
+    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none()
+        && std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_none()
+        && std::env::var_os("RUSTYFILES_APPLIED_ONCE").is_none()
+    {
+        if let Some((_, extracted)) = find_ready_direct_update(env!("CARGO_PKG_VERSION")) {
+            if can_apply {
+                let _ = apply_extracted_direct_update(&extracted, true, first.as_deref());
+            }
+        }
+    }
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
+        .set_auto_apply_on_startup(can_apply)
         .on_after_install_fast_callback(|_| {
             after_install_or_update();
             dialogs_on_by_default();
@@ -188,6 +199,103 @@ struct DirectAsset {
 static DIRECT_AVAILABLE: Mutex<Option<DirectAsset>> = Mutex::new(None);
 static DIRECT_READY_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
+fn pending_direct_root() -> Option<std::path::PathBuf> {
+    crate::settings::local_data_dir().map(|d| d.join("pending-update"))
+}
+
+fn is_valid_extracted_dir(dir: &Path) -> bool {
+    dir.join("rustyfiles.exe").is_file() && dir.join("install.ps1").is_file()
+}
+
+/// Finds a pre-extracted direct update strictly newer than `current_version`, while sweeping stale folders already installed.
+fn find_ready_direct_update_in(
+    pending_root: Option<&Path>,
+    temp_root: Option<&Path>,
+    current_version: &str,
+) -> Option<(String, std::path::PathBuf)> {
+    let cur = version_parts(current_version)?;
+    let mut best: Option<((u64, u64, u64), String, std::path::PathBuf)> = None;
+
+    if let Some(root) = pending_root {
+        if let Ok(raw) = std::fs::read_to_string(root.join("version.txt")) {
+            let ver = raw.trim().trim_start_matches('v').to_string();
+            let extracted = root.join("extracted");
+            match version_parts(&ver) {
+                Some(parts) if parts > cur && is_valid_extracted_dir(&extracted) => {
+                    best = Some((parts, ver, extracted));
+                }
+                Some(parts) if parts <= cur => {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(tmp) = temp_root {
+        if let Ok(entries) = std::fs::read_dir(tmp) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(ver_raw) = s.strip_prefix("rustyfiles-update-") else { continue };
+                let ver = ver_raw.trim().trim_start_matches('v').to_string();
+                let Some(parts) = version_parts(&ver) else { continue };
+                let dir_path = entry.path();
+                if parts <= cur {
+                    let _ = std::fs::remove_dir_all(&dir_path);
+                    continue;
+                }
+                let extracted = dir_path.join("extracted");
+                if is_valid_extracted_dir(&extracted) && best.as_ref().is_none_or(|(b, _, _)| parts > *b) {
+                    best = Some((parts, ver, extracted));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, ver, path)| (ver, path))
+}
+
+pub fn find_ready_direct_update(current_version: &str) -> Option<(String, std::path::PathBuf)> {
+    let pending = pending_direct_root();
+    let tmp = std::env::temp_dir();
+    find_ready_direct_update_in(pending.as_deref(), Some(&tmp), current_version)
+}
+
+fn apply_extracted_direct_update(extracted: &Path, relaunch: bool, open_arg: Option<&str>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+    std::thread::sleep(Duration::from_millis(300));
+    crate::dock::control::stop_for_update();
+    let splash = if relaunch { crate::update_splash::launch() } else { None };
+    let script = extracted.join("install.ps1");
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .env("RUSTYFILES_APPLIED_ONCE", "1")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script);
+    if relaunch {
+        cmd.arg("-Relaunch");
+        if let Some(arg) = open_arg.filter(|a| !a.is_empty()) {
+            cmd.arg("-OpenArg").arg(arg);
+        }
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            rf_win::handover::GATE.leave_now();
+            std::process::exit(0);
+        }
+        Err(e) => {
+            if let Some(mut s) = splash {
+                let _ = s.kill();
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
 fn pick_direct_release(releases_json: &serde_json::Value, current_version: &str, include_betas: bool) -> Option<DirectAsset> {
     let cur = version_parts(current_version)?;
     let arr = releases_json.as_array()?;
@@ -272,7 +380,7 @@ fn fetch_direct(asset: DirectAsset) {
 
     let v = asset.version.clone();
     set(State::Downloading(v.clone(), 0));
-    let stage = std::env::temp_dir().join(format!("rustyfiles-update-{v}"));
+    let stage = pending_direct_root().unwrap_or_else(|| std::env::temp_dir().join(format!("rustyfiles-update-{v}")));
     let _ = std::fs::remove_dir_all(&stage);
     if let Err(e) = std::fs::create_dir_all(&stage) {
         set(State::Failed(e.to_string()));
@@ -346,10 +454,12 @@ fn fetch_direct(asset: DirectAsset) {
         ])
         .status()
         .is_ok_and(|s| s.success());
-    if !ok || !extracted.join("rustyfiles.exe").is_file() || !extracted.join("install.ps1").is_file() {
+    if !ok || !is_valid_extracted_dir(&extracted) {
         set(State::Failed("Downloaded update package could not be unpacked".into()));
         return;
     }
+    let _ = std::fs::remove_file(&zip_path);
+    let _ = std::fs::write(stage.join("version.txt"), format!("{v}\n"));
     *DIRECT_READY_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(extracted);
     learn_importance(&v);
     set(State::Ready(v));
@@ -484,6 +594,13 @@ pub fn check(download: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
     }
+    // Reuse any already-unpacked update staged on disk (e.g. from a previous session or background scheduled task)
+    if let Some((ready_ver, extracted)) = find_ready_direct_update(&version()) {
+        *DIRECT_READY_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(extracted);
+        learn_importance(&ready_ver);
+        set(State::Ready(ready_ver));
+        return;
+    }
     let Some(um) = manager() else {
         check_direct_release(download);
         return;
@@ -511,9 +628,8 @@ pub fn check(download: bool) {
             }
             fetch(&um, *info);
         }
-        Some(Ok(_)) => set(State::UpToDate),
-        Some(Err(e)) => set(State::Failed(e.to_string())),
-        None => set(State::Failed("GitHub did not answer within 20 seconds; check the connection".into())),
+        // Fallback to direct GitHub Release zip whenever Velopack feed (releases.win.json) is absent on the fork
+        Some(Ok(_)) | Some(Err(_)) | None => check_direct_release(download),
     }
 }
 
@@ -570,12 +686,11 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
         return;
     }
     cx.spawn(async move |cx| {
-        let mut wait = Duration::from_secs(if fake { 2 } else { 30 });
+        let mut wait = Duration::from_secs(if fake { 2 } else { 5 });
         loop {
             cx.background_executor().timer(wait).await;
-            // a file manager stays open for days: a long gap meant releases waited a day to arrive
-            // (GitHub allows 60 unauthenticated calls an hour; this is one call every two hours)
-            wait = Duration::from_secs(2 * 3600);
+            // Check every 30 minutes (2 calls/hour << GitHub's 60 unauthenticated calls/hour limit)
+            wait = Duration::from_secs(30 * 60);
             let (auto, betas) = cx.update(|cx| {
                 let s = cx.global::<crate::settings::Settings>();
                 (s.auto_update, s.beta_updates)
@@ -588,6 +703,28 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
             redraw_while_busy(cx).await;
             run.await;
             cx.update(|cx| changed(cx));
+
+            // Hands-free auto-update: once ready and the user / file operations are idle, save open tabs and apply seamlessly.
+            if !fake && matches!(state(), State::Ready(_)) {
+                loop {
+                    let applied = cx.update(|cx| {
+                        if !cx.global::<crate::settings::Settings>().auto_update {
+                            return true;
+                        }
+                        if crate::workspace::is_busy_for_auto_update(cx) {
+                            return false;
+                        }
+                        let had_window = crate::workspace::any_main_window(cx);
+                        crate::workspace::save_sessions_for_update(cx);
+                        std::thread::spawn(move || restart_to_update_with(had_window));
+                        true
+                    });
+                    if applied || !matches!(state(), State::Ready(_)) {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                }
+            }
         }
     })
     .detach();
@@ -605,33 +742,20 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
 pub fn restart_to_update() {
-    if let Some(extracted) = DIRECT_READY_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
-        std::thread::sleep(Duration::from_millis(300));
-        crate::dock::control::stop_for_update();
-        let splash = crate::update_splash::launch();
-        let script = extracted.join("install.ps1");
-        match std::process::Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script)
-            .arg("-Relaunch")
-            .spawn()
-        {
-            Ok(_) => {
-                rf_win::handover::GATE.leave_now();
-                std::process::exit(0);
-            }
-            Err(e) => {
-                if let Some(mut s) = splash {
-                    let _ = s.kill();
-                }
-                set(State::Failed(e.to_string()));
-                return;
-            }
+    restart_to_update_with(true);
+}
+
+pub fn restart_to_update_with(relaunch: bool) {
+    let staged = DIRECT_READY_DIR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .or_else(|| find_ready_direct_update(&version()).map(|(_, dir)| dir));
+    if let Some(extracted) = staged {
+        if let Err(e) = apply_extracted_direct_update(&extracted, relaunch, None) {
+            set(State::Failed(e));
         }
+        return;
     }
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
@@ -754,6 +878,46 @@ mod tests {
         assert!(super::pick_direct_release(&feed, "1.2.0", false).is_none(), "already on 1.2.0");
         let beta = super::pick_direct_release(&feed, "1.2.0", true).expect("beta switch sees 1.3.0-beta.1");
         assert_eq!(beta.version, "1.3.0-beta.1");
+    }
+
+    #[test]
+    fn staged_direct_update_applies_when_newer_and_cleans_up_when_already_installed() {
+        let root = std::env::temp_dir().join(format!("rf-direct-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pending = root.join("pending-update");
+        let temp_area = root.join("temp");
+        let extracted = pending.join("extracted");
+        std::fs::create_dir_all(&extracted).unwrap();
+        std::fs::create_dir_all(&temp_area).unwrap();
+        std::fs::write(extracted.join("rustyfiles.exe"), b"mz").unwrap();
+        std::fs::write(extracted.join("install.ps1"), b"# install").unwrap();
+        std::fs::write(pending.join("version.txt"), "1.2.4\n").unwrap();
+
+        // Newer than 1.2.3 -> returned ready to apply on startup
+        let found = super::find_ready_direct_update_in(Some(&pending), Some(&temp_area), "1.2.3").expect("1.2.4 > 1.2.3");
+        assert_eq!(found.0, "1.2.4");
+        assert_eq!(found.1, extracted);
+        assert!(pending.exists(), "kept on disk while install.ps1 runs");
+
+        // Once running 1.2.4 -> cleaned up automatically and returns None (no restart loop)
+        assert!(super::find_ready_direct_update_in(Some(&pending), Some(&temp_area), "1.2.4").is_none());
+        assert!(!pending.exists(), "stale pending-update removed after upgrade");
+
+        // Legacy %TEMP%\rustyfiles-update-<ver>\extracted from 1.2.0..1.2.3 is also picked up & older ones swept
+        let old_tmp = temp_area.join("rustyfiles-update-1.2.2").join("extracted");
+        let new_tmp = temp_area.join("rustyfiles-update-1.2.5").join("extracted");
+        std::fs::create_dir_all(&old_tmp).unwrap();
+        std::fs::create_dir_all(&new_tmp).unwrap();
+        for dir in [&old_tmp, &new_tmp] {
+            std::fs::write(dir.join("rustyfiles.exe"), b"mz").unwrap();
+            std::fs::write(dir.join("install.ps1"), b"# install").unwrap();
+        }
+        let legacy = super::find_ready_direct_update_in(Some(&pending), Some(&temp_area), "1.2.4").expect("1.2.5 > 1.2.4");
+        assert_eq!(legacy.0, "1.2.5");
+        assert_eq!(legacy.1, new_tmp);
+        assert!(!temp_area.join("rustyfiles-update-1.2.2").exists(), "older temp update swept");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
