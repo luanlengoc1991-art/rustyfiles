@@ -513,10 +513,7 @@ fn open_pipe(w: &[u16], access: u32) -> Result<HANDLE, HRESULT> {
 /// when the first instance acts. When Windows refuses the grant (this process has no right to pass either) nothing else can be
 /// done from here; the trace says so.
 fn grant_foreground(h: HANDLE) {
-    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-    let mut pid = 0u32;
-    let granted = unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.is_ok() && pid != 0 && unsafe { AllowSetForegroundWindow(pid) }.is_ok();
+    let granted = crate::single_instance::pass_foreground(h);
     trace(if granted { "second: foreground right passed to the first instance" } else { "second: foreground right could not be passed" });
 }
 

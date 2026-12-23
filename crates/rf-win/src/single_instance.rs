@@ -191,6 +191,21 @@ pub fn send_to(app: &str, message: &str) -> bool {
 const BUSY_WAIT_MS: u32 = 200;
 const BUSY_TRIES: u32 = 5;
 
+/// Lets the process that serves the pipe `h` take the foreground, and says whether Windows agreed. This process was started by whoever
+/// is in front and so may pass the right on; the running copy was not, and without it Windows refuses its `SetForegroundWindow`: a
+/// picture or video opened from a folder was shown by the DirectLook that was already running, behind the folder's window.
+pub(crate) fn pass_foreground(h: HANDLE) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    server_pid(h).is_some_and(|pid| unsafe { AllowSetForegroundWindow(pid) }.is_ok())
+}
+
+/// The process at the serving end of the pipe `h`.
+fn server_pid(h: HANDLE) -> Option<u32> {
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut pid = 0u32;
+    (unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.is_ok() && pid != 0).then_some(pid)
+}
+
 fn send(pipe: &str, message: &str) -> bool {
     let w = wide(pipe);
     unsafe {
@@ -211,6 +226,8 @@ fn send(pipe: &str, message: &str) -> bool {
                 Err(_) => return false,
             }
         };
+        // before the write, so that the right is there when the running copy acts on the message
+        pass_foreground(h);
         let mut bytes = message.as_bytes().to_vec();
         bytes.push(b'\n');
         let ok = WriteFile(h, Some(&bytes), None, None).is_ok();
@@ -325,6 +342,26 @@ mod app_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), "merhaba");
+    }
+
+    /// The foreground right goes to the process that serves the pipe, so that process must be told apart correctly.
+    #[test]
+    fn the_serving_process_is_found_from_the_pipe() {
+        let app = format!("rf-test-server-{}", std::process::id());
+        serve_app(&app, |_| {});
+        let w = wide(&names_for(&app).1);
+        let t = std::time::Instant::now();
+        let h = loop {
+            let opened = unsafe { CreateFileW(PCWSTR(w.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) };
+            if let Ok(h) = opened {
+                break h;
+            }
+            assert!(t.elapsed().as_secs() < 3, "pipe never came up");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(server_pid(h), Some(std::process::id()));
+        let _ = unsafe { CloseHandle(h) };
+        assert_eq!(server_pid(HANDLE::default()), None, "no pipe: no process to pass the right to");
     }
 
     /// Issue 18: the main app asks the dock "are you there?" and, when it is, tells it "stop" right after. The server takes one

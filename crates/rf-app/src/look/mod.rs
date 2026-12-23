@@ -133,6 +133,7 @@ impl LookManager {
             v.set_path(path.clone(), w, cx);
             if standalone {
                 w.activate_window();
+                Self::raise(v.hwnd, cx);
             }
         })
         .is_some()
@@ -166,12 +167,25 @@ impl LookManager {
         if Self::with_active(cx, |v, w, cx| {
             v.open_gallery_list(paths.clone(), w, cx);
             w.activate_window();
+            Self::raise(v.hwnd, cx);
         })
         .is_some()
         {
             return;
         }
         Self::open(first, ShowOpts::default(), Some(paths), cx);
+    }
+
+    /// Puts a window the user asked for by opening a file above the others. `activate_window` alone asks Windows once and leaves the
+    /// window behind when it is refused; this one tries the other ways as well. In a task of its own, because the switch sends
+    /// messages to our window at once, while the app is still borrowed here (and after `activate_window`, which restores a
+    /// minimised window in a task too). A window that began as a Space preview has no taskbar button yet, so it gets one here.
+    fn raise(hwnd: isize, cx: &mut App) {
+        cx.spawn(async move |_| {
+            rf_win::look::win::set_show_in_taskbar(hwnd, true);
+            rf_win::window::bring_to_front_quietly(hwnd);
+        })
+        .detach();
     }
 
     fn open(path: PathBuf, opts: ShowOpts, gallery: Option<Vec<PathBuf>>, cx: &mut App) {
@@ -219,7 +233,9 @@ impl LookManager {
             focus: s.look_focus_on_open || Self::is_standalone(cx),
             ..TitleBar::window_options()
         };
-        let show_in_taskbar = s.look_show_in_taskbar;
+        let standalone = Self::is_standalone(cx);
+        // a file that was opened (not peeked at with Space) is a window to come back to, so it can be found on the taskbar
+        let show_in_taskbar = s.look_show_in_taskbar || standalone;
         match cx.open_window(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);
             rf_win::look::win::set_show_in_taskbar(hwnd, show_in_taskbar);
@@ -231,6 +247,9 @@ impl LookManager {
             Ok(h) => {
                 Self::global(cx).active = Some(h);
                 Self::report_windows(cx);
+                if standalone && let Ok(hwnd) = h.read_with(cx, |v, _| v.hwnd) {
+                    Self::raise(hwnd, cx);
+                }
                 if slow {
                     let _ = h.update(cx, |v, window, cx| v.load_in_background(true, window, cx));
                 }
