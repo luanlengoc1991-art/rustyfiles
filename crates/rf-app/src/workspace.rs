@@ -1627,7 +1627,7 @@ impl Workspace {
     pub fn open_tab_selecting(&mut self, loc: Location, select: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_tab(loc, window, cx);
         if let Some(name) = select {
-            self.active_tab().update(cx, |v, _| v.set_reselect(name));
+            self.active_tab().update(cx, |v, cx| v.select_now(name, cx));
         }
     }
 

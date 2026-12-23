@@ -932,6 +932,10 @@ pub struct FolderView {
     /// The item `reselect` names is brought to the middle of the list (Back or Up to a folder whose place is not remembered), not
     /// only just into view: at the very edge it looked like a jump to the top or the bottom.
     center_reselect: bool,
+    /// The cursor's item was just scrolled to by `apply_reselect`: the Grid scrolls to it again while it is drawn, until its width
+    /// has settled. A new tab does not know its number of columns before that, so the line came out as the item's INDEX and "show in
+    /// folder" landed at the bottom of the list, with the selected file out of view.
+    reveal_on_draw: Option<ScrollStrategy>,
     /// What the first click of a possible double click was made on (`completes_double`).
     first_click: Option<FirstClick>,
     /// Counts the listings shown (every `load`): a click belongs to the listing it was made in.
@@ -1207,6 +1211,7 @@ impl FolderView {
             col_no_autoselect: None,
             scroll_memory: Vec::new(),
             center_reselect: false,
+            reveal_on_draw: None,
             first_click: None,
             load_serial: 0,
             soft_pending: None,
@@ -2727,6 +2732,7 @@ impl FolderView {
                 self.focus_walk = false;
                 let line = self.scroll_line(found[0]);
                 self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+                self.reveal_on_draw = Some(ScrollStrategy::Center);
                 cx.notify();
             }
             // keep waiting for the rest while the watcher catches up
@@ -2753,6 +2759,7 @@ impl FolderView {
                 let strategy = if std::mem::take(&mut self.center_reselect) { ScrollStrategy::Center } else { ScrollStrategy::Nearest };
                 let line = self.scroll_line(vi);
                 self.scroll.scroll_to_item(line, strategy);
+                self.reveal_on_draw = Some(strategy);
                 if std::mem::take(&mut self.rename_after_load) {
                     self.pending_rename = true;
                 }
@@ -5630,9 +5637,10 @@ impl FolderView {
         self.reselect = Some(name);
     }
 
-    /// Selects `name` and scrolls to it: now when the folder is listed, or once it is.
+    /// Selects `name` and brings it to the middle of the list: now when the folder is listed, or once it is.
     pub(crate) fn select_now(&mut self, name: String, cx: &mut Context<Self>) {
         self.reselect = Some(name);
+        self.center_reselect = true;
         if !self.loading {
             self.apply_reselect(cx);
         }
@@ -7047,6 +7055,10 @@ impl FolderView {
             let avail = self.content_width - px(12.);
             let cols = ((avail / (self.grid_tile_w() + GRID_GAP)).floor() as usize).max(1);
             self.grid_cols = cols;
+            if let (Some(strategy), Some(vi)) = (self.reveal_on_draw, self.cursor) {
+                let line = self.grid_line_of(vi);
+                self.scroll.scroll_to_item(line, strategy);
+            }
             let rows = if self.grid_grouped() { self.grid_units_now().0.len() } else { count.div_ceil(cols) };
             list_body = true;
             uniform_list("grid", rows, cx.processor(|this, range, window, cx| this.render_grid_rows(range, window, cx)))
@@ -7076,6 +7088,9 @@ impl FolderView {
                         v.content_width = bounds.size.width;
                         LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
                         cx.notify();
+                    } else {
+                        // (drawn at its real width: from here on the list is the user's to scroll)
+                        v.reveal_on_draw = None;
                     }
                     changed
                 });
